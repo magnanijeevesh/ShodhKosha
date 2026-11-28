@@ -9,6 +9,8 @@ from typing import Optional, Sequence
 
 from PyQt6.QtCore import (
     QAbstractTableModel,
+    QByteArray,
+    QEvent,
     QMimeData,
     QModelIndex,
     QSettings,
@@ -46,21 +48,27 @@ from PyQt6.QtWidgets import (
 )
 
 from shodhkosha.ai_analysis_worker import MODEL_SETTING_KEY, AiAnalysisQueue
+from shodhkosha.app_settings import AppSettings, AppSettingsStore, normalize_display_name
 from shodhkosha.bibtex_formatter import export_bibtex, format_bibtex_entry
 from shodhkosha.document_panels import AnnotationsPanel, PageHitsPanel
 from shodhkosha.doi_lookup import title_matches_text
 from shodhkosha.doi_lookup_worker import DoiLookupQueue
 from shodhkosha.library_database import (
+    Collection,
     DuplicateNameError,
+    InvalidCollectionMoveError,
     LibraryDatabase,
     Paper,
     PaperFilter,
     RecordNotFoundError,
 )
+from shodhkosha.library_lock import HEARTBEAT_INTERVAL_SECONDS, create_backup, list_backups
+from shodhkosha.library_session import LibrarySession
 from shodhkosha.library_storage import (
     LibraryStorage,
     LibraryStorageError,
     collect_pdf_paths,
+    sanitize_file_name,
     tidy_file_stem,
 )
 from shodhkosha.metadata_inspector_widget import MetadataInspectorWidget
@@ -77,7 +85,10 @@ _FILTER_ALL = "all"
 _FILTER_UNFILED = "unfiled"
 _FILTER_FOLDER = "folder"
 _FILTER_TAG = "tag"
+_FILTER_COLLECTION = "collection"
 _SIDEBAR_HEADING = "heading"
+_COLLECTIONS_HEADING_ID = -1  # item id that marks the Collections heading
+PAPER_IDS_MIME_TYPE = "application/x-shodhkosha-paper-ids"
 
 _FILTER_ROLE = Qt.ItemDataRole.UserRole
 _SORT_ROLE = Qt.ItemDataRole.UserRole
@@ -86,6 +97,26 @@ _AUTOMATIC_LOOKUP_SETTING_KEY = "automatic_doi_lookup"
 _DETAILS_TAB, _HIGHLIGHTS_TAB, _SEARCH_HITS_TAB, _STUDY_CARDS_TAB = range(4)
 _SEARCH_DELAY_MILLISECONDS = 150
 _MAXIMUM_AUTHORS_SHOWN = 3
+
+
+@dataclass(frozen=True)
+class ReopenRequest:
+    """Set on the window when it closes so the library is opened again,
+    for example in another folder or after restoring a backup."""
+
+    restore_from: Optional[Path] = None
+
+
+def encode_paper_ids(paper_ids: Sequence[int]) -> bytes:
+    return ",".join(str(paper_id) for paper_id in paper_ids).encode("ascii")
+
+
+def decode_paper_ids(data: bytes) -> list[int]:
+    paper_ids = []
+    for part in bytes(data).decode("ascii", "ignore").split(","):
+        if part.strip().isdigit():
+            paper_ids.append(int(part))
+    return paper_ids
 
 
 @dataclass
@@ -138,6 +169,24 @@ class PaperTableModel(QAbstractTableModel):
     def columnCount(self, parent: QModelIndex = QModelIndex()) -> int:  # noqa: N802
         return 0 if parent.isValid() else len(self.COLUMN_TITLES)
 
+    def flags(self, index: QModelIndex) -> Qt.ItemFlag:
+        base_flags = super().flags(index)
+        return base_flags | Qt.ItemFlag.ItemIsDragEnabled if index.isValid() else base_flags
+
+    def mimeTypes(self) -> list[str]:  # noqa: N802
+        return [PAPER_IDS_MIME_TYPE]
+
+    def mimeData(self, indexes) -> QMimeData:  # noqa: N802
+        """Dragged papers, for dropping onto a collection in the sidebar."""
+        paper_ids: list[int] = []
+        for index in indexes:
+            paper = self.paper_at(index.row())
+            if paper is not None and paper.paper_id not in paper_ids:
+                paper_ids.append(paper.paper_id)
+        mime_data = QMimeData()
+        mime_data.setData(PAPER_IDS_MIME_TYPE, QByteArray(encode_paper_ids(paper_ids)))
+        return mime_data
+
     def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):  # noqa: N802
         if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.DisplayRole:
             return self.COLUMN_TITLES[section]
@@ -175,13 +224,34 @@ class PaperTableModel(QAbstractTableModel):
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, database: LibraryDatabase, storage: LibraryStorage) -> None:
+    """``session`` describes the open library (lock, read-only state, backups);
+    without one the window edits ``database`` freely, as before sharing existed.
+    When the window closes, ``reopen_request`` says whether to open a library
+    again rather than quit."""
+
+    def __init__(
+        self,
+        database: LibraryDatabase,
+        storage: LibraryStorage,
+        *,
+        session: Optional[LibrarySession] = None,
+        settings_store: Optional[AppSettingsStore] = None,
+        app_settings: Optional[AppSettings] = None,
+    ) -> None:
         super().__init__()
         self._database = database
         self._storage = storage
+        self._session = session
+        self._settings_store = settings_store
+        self._app_settings = app_settings or AppSettings()
+        self.reopen_request: Optional[ReopenRequest] = None
         self._active_filter: tuple[str, Optional[int]] = (_FILTER_ALL, None)
         self._displayed_paper_id: Optional[int] = None
         self._is_refreshing_list = False
+        self._database_seen_modified_time = (
+            session.database_modified_time() if session is not None else None
+        )
+        self._library_free_reported = False
 
         self.setWindowTitle(APPLICATION_NAME)
         self.setAcceptDrops(True)
@@ -212,11 +282,19 @@ class MainWindow(QMainWindow):
         self._doi_queue.lookup_succeeded.connect(self._on_automatic_lookup_succeeded)
         self._doi_queue.message_reported.connect(self._show_status)
 
+        self._heartbeat_timer = QTimer(self)
+        self._heartbeat_timer.setInterval(HEARTBEAT_INTERVAL_SECONDS * 1000)
+        self._heartbeat_timer.timeout.connect(self._on_heartbeat)
+        if self._session is not None:
+            self._heartbeat_timer.start()
+
+        self._apply_read_only_state()
         self._refresh_sidebar()
         self._refresh_paper_list()
         self._update_document_panels()
-        # Papers added before full-text search existed are indexed now.
-        self._text_index_queue.enqueue(self._database.list_unindexed_paper_ids())
+        if not self._is_read_only:
+            # Papers added before full-text search existed are indexed now.
+            self._text_index_queue.enqueue(self._database.list_unindexed_paper_ids())
 
     # ------------------------------------------------------------- construction
 
@@ -244,6 +322,43 @@ class MainWindow(QMainWindow):
 
         self._new_folder_action = QAction("New Folder", self)
         self._new_folder_action.triggered.connect(self._create_folder)
+
+        self._new_collection_action = QAction("New Collection", self)
+        self._new_collection_action.setToolTip(
+            "Make a collection, for example the references of one manuscript"
+        )
+        self._new_collection_action.triggered.connect(
+            lambda _checked=False: self._create_collection()
+        )
+
+        self._choose_library_action = QAction("Choose Library Folder\u2026", self)
+        self._choose_library_action.setToolTip(
+            "Open a library in another folder, for example one shared on OneDrive"
+        )
+        self._choose_library_action.triggered.connect(
+            lambda _checked=False: self._choose_library_folder()
+        )
+        self._reopen_library_action = QAction("Reopen Library", self)
+        self._reopen_library_action.setToolTip(
+            "Open the library again: start editing if nobody else is, or load the latest changes"
+        )
+        self._reopen_library_action.triggered.connect(
+            lambda _checked=False: self._request_reopen(ReopenRequest())
+        )
+        self._open_library_folder_action = QAction("Show Library Folder", self)
+        self._open_library_folder_action.triggered.connect(
+            lambda _checked=False: QDesktopServices.openUrl(
+                QUrl.fromLocalFile(str(self._storage.library_directory))
+            )
+        )
+        self._back_up_now_action = QAction("Back Up Now", self)
+        self._back_up_now_action.triggered.connect(lambda _checked=False: self._back_up_now())
+        self._restore_backup_action = QAction("Restore from Backup\u2026", self)
+        self._restore_backup_action.triggered.connect(
+            lambda _checked=False: self._restore_from_backup()
+        )
+        self._change_name_action = QAction("Change Your Name\u2026", self)
+        self._change_name_action.triggered.connect(lambda _checked=False: self._change_display_name())
 
         self._focus_search_action = QAction("Search", self)
         self._focus_search_action.setShortcut(QKeySequence.StandardKey.Find)
@@ -279,7 +394,10 @@ class MainWindow(QMainWindow):
         self._dark_mode_action = QAction("Dark Mode", self)
         self._dark_mode_action.setCheckable(True)
         self._dark_mode_action.setChecked(
-            normalize_theme_name(self._database.get_setting("theme", LIGHT_THEME)) == DARK_THEME
+            normalize_theme_name(
+                self._app_settings.theme or self._database.get_setting("theme", LIGHT_THEME)
+            )
+            == DARK_THEME
         )
         self._dark_mode_action.toggled.connect(self._set_dark_mode)
 
@@ -288,9 +406,26 @@ class MainWindow(QMainWindow):
         toolbar.setObjectName("mainToolbar")
         toolbar.setMovable(False)
         toolbar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        library_button = QToolButton(toolbar)
+        library_button.setText("Library")
+        library_button.setToolTip("Choose, reopen, back up or restore the library")
+        library_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        library_menu = QMenu(library_button)
+        library_menu.addAction(self._choose_library_action)
+        library_menu.addAction(self._reopen_library_action)
+        library_menu.addAction(self._open_library_folder_action)
+        library_menu.addSeparator()
+        library_menu.addAction(self._back_up_now_action)
+        library_menu.addAction(self._restore_backup_action)
+        library_menu.addSeparator()
+        library_menu.addAction(self._change_name_action)
+        library_button.setMenu(library_menu)
+        toolbar.addWidget(library_button)
+
         toolbar.addAction(self._import_action)
         toolbar.addAction(self._import_folder_action)
         toolbar.addAction(self._new_folder_action)
+        toolbar.addAction(self._new_collection_action)
 
         toolbar.addAction(self._copy_bibtex_action)
 
@@ -352,6 +487,10 @@ class MainWindow(QMainWindow):
         self._sidebar.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self._sidebar.customContextMenuRequested.connect(self._show_sidebar_menu)
         self._sidebar.currentItemChanged.connect(self._on_sidebar_selection_changed)
+        # Papers dragged from the list can be dropped on a collection.
+        self._sidebar.setAcceptDrops(True)
+        self._sidebar.viewport().setAcceptDrops(True)
+        self._sidebar.viewport().installEventFilter(self)
         return self._sidebar
 
     def _build_reference_pane(self) -> QWidget:
@@ -371,7 +510,9 @@ class MainWindow(QMainWindow):
         self._paper_table = QTableView(self)
         self._paper_table.setModel(self._paper_proxy)
         self._paper_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self._paper_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self._paper_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self._paper_table.setDragEnabled(True)
+        self._paper_table.setDragDropMode(QAbstractItemView.DragDropMode.DragOnly)
         self._paper_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self._paper_table.setAlternatingRowColors(True)
         self._paper_table.setShowGrid(False)
@@ -459,6 +600,9 @@ class MainWindow(QMainWindow):
         self._index_indicator_label = QLabel(self)
         self._ai_indicator_label = QLabel(self)
         self._reference_count_label = QLabel(self)
+        self._editing_label = QLabel(self)
+        self._editing_label.setObjectName("mutedLabel")
+        self.statusBar().addPermanentWidget(self._editing_label)
         self.statusBar().addPermanentWidget(self._index_indicator_label)
         self.statusBar().addPermanentWidget(self._ai_indicator_label)
         self.statusBar().addPermanentWidget(self._reference_count_label)
@@ -485,6 +629,7 @@ class MainWindow(QMainWindow):
         settings.setValue("window/geometry", self.saveGeometry())
         settings.setValue("window/main_splitter_v2", self._main_splitter.saveState())
         settings.setValue("window/document_splitter", self._document_splitter.saveState())
+        self._heartbeat_timer.stop()
         self._ai_queue.finish_background_work()
         self._text_index_queue.finish_background_work()
         self._doi_queue.finish_background_work()
@@ -495,7 +640,12 @@ class MainWindow(QMainWindow):
 
     def _set_dark_mode(self, enabled: bool) -> None:
         theme_name = DARK_THEME if enabled else LIGHT_THEME
-        self._database.set_setting("theme", theme_name)
+        # The theme is personal, so it is kept in this user's settings, not the library.
+        self._app_settings.theme = theme_name
+        if self._settings_store is not None:
+            self._settings_store.save(self._app_settings)
+        elif not self._is_read_only:
+            self._database.set_setting("theme", theme_name)
         apply_theme(QApplication.instance(), theme_name)
         self._viewer.set_dark_pages(enabled)
 
@@ -524,6 +674,20 @@ class MainWindow(QMainWindow):
 
         add_item(self._sidebar, "All References", self._database.count_papers(), _FILTER_ALL)
         add_item(self._sidebar, "Unfiled", self._database.count_unfiled_papers(), _FILTER_UNFILED)
+
+        collections_heading = add_item(
+            self._sidebar, "Collections", None, _SIDEBAR_HEADING, _COLLECTIONS_HEADING_ID
+        )
+        collections_heading.setToolTip(
+            0, "Right-click to make a collection; drag references onto one to add them"
+        )
+        collection_items: dict[int, QTreeWidgetItem] = {}
+        for collection in self._database.list_collections():
+            parent_item = collection_items.get(collection.parent_id, collections_heading)
+            collection_items[collection.collection_id] = add_item(
+                parent_item, collection.name, collection.paper_count, _FILTER_COLLECTION,
+                collection.collection_id,
+            )
 
         folders_heading = add_item(self._sidebar, "Folders", None, _SIDEBAR_HEADING)
         for folder in self._database.list_folders():
@@ -575,15 +739,22 @@ class MainWindow(QMainWindow):
 
     def _show_sidebar_menu(self, position) -> None:
         item = self._sidebar.itemAt(position)
+        kind, item_id = self._sidebar_item_key(item) if item is not None else (None, None)
         menu = QMenu(self)
-        menu.addAction(self._new_folder_action)
-        if item is not None:
-            kind, item_id = self._sidebar_item_key(item)
+        if kind == _FILTER_COLLECTION:
+            self._add_collection_menu_entries(menu, item_id)
+        elif kind == _SIDEBAR_HEADING and item_id == _COLLECTIONS_HEADING_ID:
+            menu.addAction(self._new_collection_action)
+        else:
+            menu.addAction(self._new_folder_action)
+            menu.addAction(self._new_collection_action)
             if kind in (_FILTER_FOLDER, _FILTER_TAG):
                 noun = "Folder" if kind == _FILTER_FOLDER else "Tag"
                 menu.addSeparator()
                 rename_action = menu.addAction(f"Rename {noun}…")
                 delete_action = menu.addAction(f"Delete {noun}…")
+                rename_action.setEnabled(not self._is_read_only)
+                delete_action.setEnabled(not self._is_read_only)
                 rename_action.triggered.connect(
                     lambda: self._rename_sidebar_entry(kind, item_id, item.text(0))
                 )
@@ -592,7 +763,429 @@ class MainWindow(QMainWindow):
                 )
         menu.exec(self._sidebar.viewport().mapToGlobal(position))
 
+    def _collection_id_at(self, position) -> Optional[int]:
+        item = self._sidebar.itemAt(position)
+        if item is None:
+            return None
+        kind, item_id = self._sidebar_item_key(item)
+        return item_id if kind == _FILTER_COLLECTION else None
+
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802
+        """Accept references dragged from the list onto a collection in the sidebar."""
+        if watched is self._sidebar.viewport() and event.type() in (
+            QEvent.Type.DragEnter,
+            QEvent.Type.DragMove,
+            QEvent.Type.Drop,
+        ):
+            if not event.mimeData().hasFormat(PAPER_IDS_MIME_TYPE):
+                return False  # files from outside: let the window import them
+            if event.type() == QEvent.Type.DragEnter:
+                event.acceptProposedAction()  # so drag-move events follow
+                return True
+            collection_id = self._collection_id_at(event.position().toPoint())
+            if collection_id is None or self._is_read_only:
+                event.ignore()
+                return True
+            event.acceptProposedAction()
+            if event.type() == QEvent.Type.Drop:
+                paper_ids = decode_paper_ids(event.mimeData().data(PAPER_IDS_MIME_TYPE).data())
+                # Finish the drag before the sidebar is rebuilt.
+                QTimer.singleShot(
+                    0, lambda: self._add_papers_to_collection(collection_id, paper_ids)
+                )
+            return True
+        return super().eventFilter(watched, event)
+
+    # -------------------------------------------------------------- collections
+
+    def _collection_paths(self) -> list[tuple[int, str]]:
+        """(collection id, 'Parent / Child' path) for every collection, in tree order."""
+        names: dict[int, str] = {}
+        paths = []
+        for collection in self._database.list_collections():
+            prefix = names.get(collection.parent_id) if collection.parent_id is not None else None
+            path = f"{prefix} / {collection.name}" if prefix else collection.name
+            names[collection.collection_id] = path
+            paths.append((collection.collection_id, path))
+        return paths
+
+    def _add_collection_menu_entries(self, menu: QMenu, collection_id: int) -> None:
+        try:
+            collection = self._database.get_collection(collection_id)
+        except RecordNotFoundError:
+            return
+        editable = not self._is_read_only
+        menu.addAction(self._new_collection_action)
+        subcollection_action = menu.addAction("New Subcollection\u2026")
+        subcollection_action.setEnabled(editable)
+        subcollection_action.triggered.connect(
+            lambda _checked=False: self._create_collection(parent_id=collection_id)
+        )
+        menu.addSeparator()
+        export_action = menu.addAction("Export to BibTeX\u2026")
+        export_action.setToolTip("Save this collection's references as a .bib file")
+        export_action.triggered.connect(
+            lambda _checked=False: self._export_collection_bibtex(collection_id)
+        )
+        menu.addSeparator()
+        for text, handler in (
+            ("Rename Collection\u2026", lambda: self._rename_collection(collection)),
+            ("Move Collection To\u2026", lambda: self._move_collection(collection)),
+            ("Delete Collection\u2026", lambda: self._delete_collection(collection)),
+        ):
+            action = menu.addAction(text)
+            action.setEnabled(editable)
+            action.triggered.connect(lambda _checked=False, run=handler: run())
+
+    def _create_collection(
+        self, parent_id: Optional[int] = None, add_paper_ids: Sequence[int] = ()
+    ) -> None:
+        if self._refuse_if_read_only():
+            return
+        title = "New Subcollection" if parent_id is not None else "New Collection"
+        name, accepted = QInputDialog.getText(self, title, "Collection name:")
+        if not accepted or not name.strip():
+            return
+        try:
+            collection = self._database.create_collection(name, parent_id)
+        except (DuplicateNameError, RecordNotFoundError) as error:
+            QMessageBox.information(self, APPLICATION_NAME, str(error))
+            return
+        if add_paper_ids:
+            self._add_papers_to_collection(collection.collection_id, add_paper_ids)
+        else:
+            self._refresh_sidebar()
+            self._show_status(f"Collection \u201c{collection.name}\u201d created.")
+
+    def _add_papers_to_collection(self, collection_id: int, paper_ids: Sequence[int]) -> None:
+        if self._refuse_if_read_only() or not paper_ids:
+            return
+        try:
+            added = self._database.add_papers_to_collection(collection_id, paper_ids)
+            name = self._database.get_collection(collection_id).name
+        except RecordNotFoundError:
+            return
+        self._refresh_everything(reload_inspector=False)
+        already = len(set(paper_ids)) - added
+        message = f"Added {added} reference{'' if added == 1 else 's'} to \u201c{name}\u201d."
+        if already:
+            message += f" {already} {'was' if already == 1 else 'were'} already in it."
+        self._show_status(message)
+
+    def _remove_papers_from_collection(self, collection_id: int, paper_ids: Sequence[int]) -> None:
+        if self._refuse_if_read_only():
+            return
+        removed = self._database.remove_papers_from_collection(collection_id, paper_ids)
+        self._paper_table.clearSelection()
+        self._refresh_everything()
+        self._show_status(
+            f"Removed {removed} reference{'' if removed == 1 else 's'} from the collection "
+            "(they are still in the library)."
+        )
+
+    def _rename_collection(self, collection: Collection) -> None:
+        if self._refuse_if_read_only():
+            return
+        name, accepted = QInputDialog.getText(
+            self, "Rename Collection", "New collection name:", text=collection.name
+        )
+        if not accepted or not name.strip() or name.strip() == collection.name:
+            return
+        try:
+            self._database.rename_collection(collection.collection_id, name)
+        except DuplicateNameError as error:
+            QMessageBox.information(self, APPLICATION_NAME, str(error))
+            return
+        self._refresh_sidebar()
+
+    def _move_collection(self, collection: Collection) -> None:
+        if self._refuse_if_read_only():
+            return
+        excluded = {collection.collection_id}
+        excluded.update(self._database.collection_descendant_ids(collection.collection_id))
+        top_level_label = "(Top level)"
+        targets: list[tuple[Optional[int], str]] = [(None, top_level_label)]
+        targets += [(cid, path) for cid, path in self._collection_paths() if cid not in excluded]
+        labels = [label for _cid, label in targets]
+        current_index = next(
+            (index for index, (cid, _label) in enumerate(targets) if cid == collection.parent_id), 0
+        )
+        label, accepted = QInputDialog.getItem(
+            self, "Move Collection", f"Move \u201c{collection.name}\u201d into:",
+            labels, current_index, False,
+        )
+        if not accepted:
+            return
+        new_parent_id = targets[labels.index(label)][0]
+        if new_parent_id == collection.parent_id:
+            return
+        try:
+            self._database.move_collection(collection.collection_id, new_parent_id)
+        except (DuplicateNameError, InvalidCollectionMoveError) as error:
+            QMessageBox.information(self, APPLICATION_NAME, str(error))
+            return
+        self._refresh_sidebar()
+
+    def _delete_collection(self, collection: Collection) -> None:
+        if self._refuse_if_read_only():
+            return
+        subcollection_count = len(self._database.collection_descendant_ids(collection.collection_id))
+        details = "Its references stay in the library."
+        if subcollection_count:
+            details = (
+                f"Its {subcollection_count} subcollection"
+                f"{'' if subcollection_count == 1 else 's'} will be deleted too. " + details
+            )
+        answer = QMessageBox.question(
+            self,
+            APPLICATION_NAME,
+            f"Delete the collection \u201c{collection.name}\u201d?\n\n{details}",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self._database.delete_collection(collection.collection_id)
+        self._refresh_everything()
+
+    def _export_collection_bibtex(self, collection_id: int) -> None:
+        try:
+            collection = self._database.get_collection(collection_id)
+            papers = self._database.list_collection_papers(collection_id)
+        except RecordNotFoundError:
+            return
+        if not papers:
+            self._show_status(f"\u201c{collection.name}\u201d has no references to export yet.")
+            return
+        self._write_bibtex_file(papers, sanitize_file_name(collection.name, "references") + ".bib")
+
+    def _fill_add_to_collection_menu(self, menu: QMenu, paper_ids: Sequence[int]) -> None:
+        depth_by_id: dict[int, int] = {}
+        for collection in self._database.list_collections():
+            depth = 0
+            if collection.parent_id is not None:
+                depth = depth_by_id.get(collection.parent_id, 0) + 1
+            depth_by_id[collection.collection_id] = depth
+            action = menu.addAction("\u2003" * depth + collection.name)
+            action.triggered.connect(
+                lambda _checked=False, cid=collection.collection_id:
+                self._add_papers_to_collection(cid, paper_ids)
+            )
+        if depth_by_id:
+            menu.addSeparator()
+        menu.addAction("New Collection\u2026").triggered.connect(
+            lambda _checked=False: self._create_collection(add_paper_ids=paper_ids)
+        )
+
+    # ----------------------------------------------------------- read-only mode
+
+    @property
+    def _is_read_only(self) -> bool:
+        return self._database.read_only
+
+    def _refuse_if_read_only(self) -> bool:
+        """True (after telling the user) when the library cannot be changed now."""
+        if self._is_read_only:
+            self._show_status(
+                "The library is read-only while someone else is editing it. "
+                "Library \u203a Reopen Library once they have finished."
+            )
+        return self._is_read_only
+
+    def _apply_read_only_state(self) -> None:
+        """Enable or disable everything that changes the library."""
+        read_only = self._is_read_only
+        for action in (
+            self._import_action,
+            self._import_folder_action,
+            self._new_folder_action,
+            self._new_collection_action,
+            self._tidy_names_action,
+            self._automatic_lookup_action,
+            self._mirror_action,
+            self._analyze_selected_action,
+            self._analyze_missing_action,
+            self._choose_model_action,
+        ):
+            action.setEnabled(not read_only)
+        can_back_up = self._session is not None and not read_only
+        self._back_up_now_action.setEnabled(can_back_up)
+        self._restore_backup_action.setEnabled(can_back_up)
+        self._reopen_library_action.setEnabled(self._session is not None)
+        self._choose_library_action.setEnabled(self._settings_store is not None)
+        self._change_name_action.setEnabled(self._settings_store is not None)
+        self._viewer.set_read_only(read_only)
+        self._inspector.apply_read_only_state()
+        self._update_study_cards_panel()
+        self._update_editing_label()
+        library_name = self._storage.library_directory.name
+        suffix = " (read-only)" if read_only else ""
+        self.setWindowTitle(f"{APPLICATION_NAME} \u2014 {library_name}{suffix}")
+
+    def _update_editing_label(self, text: Optional[str] = None) -> None:
+        session = self._session
+        if text is None:
+            if session is None:
+                text = ""
+            elif self._is_read_only:
+                holder = session.lock_holder
+                who = holder.description if holder is not None else "Someone else"
+                text = f"Read-only \u00b7 {who} is editing"
+            else:
+                text = f"Editing as {session.lock.owner_name}"
+        self._editing_label.setText(text)
+
+    def _on_heartbeat(self) -> None:
+        """Keep the lock alive while editing; while reading, watch for changes."""
+        session = self._session
+        if session is None:
+            return
+        if not self._is_read_only:
+            if session.lock.refresh_heartbeat():
+                return
+            session.lock_holder = session.lock.read()
+            self._database.make_read_only()
+            self._apply_read_only_state()
+            who = (
+                session.lock_holder.description if session.lock_holder is not None
+                else "Someone else"
+            )
+            QMessageBox.warning(
+                self,
+                APPLICATION_NAME,
+                f"{who} has taken over editing this library, probably because this "
+                "computer was asleep or offline for a while.\n\nShodhKosha is now "
+                "read-only here. Unsaved highlights in the open PDF cannot be saved to "
+                "the library; use Share PDF \u203a Save a Copy As to keep them.",
+            )
+            return
+
+        holder = session.lock.read()
+        if holder is None or session.lock.is_stale(holder):
+            if not self._library_free_reported:
+                self._library_free_reported = True
+                self._update_editing_label("Read-only \u00b7 nobody is editing now")
+                self._show_status(
+                    "Nobody is editing the library now. "
+                    "Choose Library \u203a Reopen Library to edit it.",
+                    0,
+                )
+            return
+        self._library_free_reported = False
+        modified_time = session.database_modified_time()
+        if modified_time is not None and modified_time != self._database_seen_modified_time:
+            self._database_seen_modified_time = modified_time
+            self._show_status(
+                f"{holder.owner_name} has saved changes. "
+                "Choose Library \u203a Reopen Library to see them.",
+                0,
+            )
+
+    # ------------------------------------------------------------ library folder
+
+    def _request_reopen(self, request: ReopenRequest) -> bool:
+        """Close the window so the library is opened again. False if the user
+        cancelled closing (for example to keep unsaved PDF changes)."""
+        self.reopen_request = request
+        if not self.close():
+            self.reopen_request = None
+            return False
+        return True
+
+    def _choose_library_folder(self) -> None:
+        if self._settings_store is None:
+            return
+        folder = QFileDialog.getExistingDirectory(
+            self, "Choose Library Folder", str(self._storage.library_directory.parent)
+        )
+        if not folder:
+            return
+        if Path(folder) == self._storage.library_directory:
+            self._show_status("That library is already open.")
+            return
+        previous_directory = self._app_settings.library_directory
+        self._app_settings.library_directory = folder
+        self._settings_store.save(self._app_settings)
+        if not self._request_reopen(ReopenRequest()):
+            self._app_settings.library_directory = previous_directory
+            self._settings_store.save(self._app_settings)
+
+    def _back_up_now(self) -> None:
+        if self._session is None or self._refuse_if_read_only():
+            return
+        try:
+            backup_path = create_backup(self._storage.database_path, self._session.backup_directory)
+        except Exception as error:  # sqlite3 or file system
+            QMessageBox.warning(self, APPLICATION_NAME, f"The backup could not be made:\n\n{error}")
+            return
+        if backup_path is not None:
+            self._show_status(f"Library backed up to backups/{backup_path.name}.")
+
+    def _restore_from_backup(self) -> None:
+        if self._session is None or self._refuse_if_read_only():
+            return
+        backups = list_backups(self._session.backup_directory)
+        if not backups:
+            QMessageBox.information(self, APPLICATION_NAME, "There are no backups yet.")
+            return
+        labels = []
+        for backup in backups:
+            label = backup.label
+            if backup.path == self._session.backup_path:
+                label += "  (when this session started)"
+            labels.append(label)
+        label, accepted = QInputDialog.getItem(
+            self,
+            "Restore from Backup",
+            "Put the library back as it was at:",
+            labels,
+            0,
+            False,
+        )
+        if not accepted:
+            return
+        backup = backups[labels.index(label)]
+        answer = QMessageBox.question(
+            self,
+            APPLICATION_NAME,
+            f"Restore the library as it was at {backup.label}?\n\n"
+            "References, details, folders, tags and collections changed since then are "
+            "replaced. PDF files are not changed. The library as it is now is backed up "
+            "first, so this can be undone.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self._request_reopen(ReopenRequest(restore_from=backup.path))
+
+    def _change_display_name(self) -> None:
+        if self._settings_store is None:
+            return
+        current_name = self._app_settings.display_name
+        name, accepted = QInputDialog.getText(
+            self,
+            "Your Name",
+            "Name shown to others while you edit a shared library:",
+            text=current_name,
+        )
+        if not accepted:
+            return
+        try:
+            name = normalize_display_name(name)
+        except ValueError:
+            return
+        self._app_settings.display_name = name
+        self._settings_store.save(self._app_settings)
+        if self._session is not None:
+            self._session.lock.owner_name = name
+            if not self._is_read_only:
+                self._session.lock.refresh_heartbeat()
+        self._update_editing_label()
+        self._show_status(f"Your name is now \u201c{name}\u201d.")
+
     def _create_folder(self) -> None:
+        if self._refuse_if_read_only():
+            return
         name, accepted = QInputDialog.getText(self, "New Folder", "Folder name:")
         if not accepted or not name.strip():
             return
@@ -604,6 +1197,8 @@ class MainWindow(QMainWindow):
         self._refresh_everything()
 
     def _rename_sidebar_entry(self, kind: str, item_id: int, current_name: str) -> None:
+        if self._refuse_if_read_only():
+            return
         noun = "folder" if kind == _FILTER_FOLDER else "tag"
         name, accepted = QInputDialog.getText(
             self, f"Rename {noun.capitalize()}", f"New {noun} name:", text=current_name
@@ -622,6 +1217,8 @@ class MainWindow(QMainWindow):
         self._refresh_everything()
 
     def _delete_sidebar_entry(self, kind: str, item_id: int, name: str) -> None:
+        if self._refuse_if_read_only():
+            return
         if kind == _FILTER_FOLDER:
             question = (
                 f"Delete the folder “{name}”?\n\n"
@@ -654,6 +1251,7 @@ class MainWindow(QMainWindow):
             folder_id=item_id if kind == _FILTER_FOLDER else None,
             unfiled_only=kind == _FILTER_UNFILED,
             tag_id=item_id if kind == _FILTER_TAG else None,
+            collection_id=item_id if kind == _FILTER_COLLECTION else None,
         )
 
     def _refresh_paper_list(
@@ -712,10 +1310,29 @@ class MainWindow(QMainWindow):
         self._refresh_paper_list(select_paper_id, reload_inspector)
 
     def _selected_paper(self) -> Optional[Paper]:
-        selected_rows = self._paper_table.selectionModel().selectedRows()
+        """The paper shown in the viewer: the current row, or the first selected one."""
+        selection_model = self._paper_table.selectionModel()
+        selected_rows = selection_model.selectedRows()
         if not selected_rows:
             return None
-        return self._paper_model.paper_at(self._paper_proxy.mapToSource(selected_rows[0]).row())
+        current_index = selection_model.currentIndex()
+        if current_index.isValid() and selection_model.isRowSelected(current_index.row()):
+            chosen = current_index
+        else:
+            chosen = selected_rows[0]
+        return self._paper_model.paper_at(self._paper_proxy.mapToSource(chosen).row())
+
+    def _selected_papers(self) -> list[Paper]:
+        """Every selected paper, in list order."""
+        rows = sorted(index.row() for index in self._paper_table.selectionModel().selectedRows())
+        papers = []
+        for row in rows:
+            paper = self._paper_model.paper_at(
+                self._paper_proxy.mapToSource(self._paper_proxy.index(row, 0)).row()
+            )
+            if paper is not None:
+                papers.append(paper)
+        return papers
 
     def _focus_search_field(self) -> None:
         self._search_field.setFocus()
@@ -760,6 +1377,18 @@ class MainWindow(QMainWindow):
         """Ask what to do with unsaved PDF edits. Returns False if the user cancels."""
         if not self._viewer.has_unsaved_changes:
             return True
+        if self._is_read_only:
+            # Editing ended (the lock was taken over); these changes cannot be saved.
+            answer = QMessageBox.question(
+                self,
+                APPLICATION_NAME,
+                "This PDF has changes that cannot be saved, because the library is "
+                "read-only now.\n\nDiscard them? (Cancel, then Share PDF \u203a Save a "
+                "Copy As, keeps them in a separate file.)",
+                QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel,
+            )
+            return answer == QMessageBox.StandardButton.Discard
         message_box = QMessageBox(self)
         message_box.setIcon(QMessageBox.Icon.Question)
         message_box.setWindowTitle(APPLICATION_NAME)
@@ -830,12 +1459,31 @@ class MainWindow(QMainWindow):
         menu.addAction("Copy BibTeX").triggered.connect(
             lambda _checked=False: self._copy_bibtex(paper)
         )
+        # Collection entries act on every selected reference when the
+        # right-clicked one is part of the selection.
+        selected_papers = self._selected_papers()
+        if paper.paper_id not in {selected.paper_id for selected in selected_papers}:
+            selected_papers = [paper]
+        selected_ids = [selected.paper_id for selected in selected_papers]
+        count_text = f" ({len(selected_ids)} References)" if len(selected_ids) > 1 else ""
+        collection_menu = menu.addMenu(f"Add to Collection{count_text}")
+        collection_menu.setEnabled(not self._is_read_only)
+        self._fill_add_to_collection_menu(collection_menu, selected_ids)
+        kind, active_id = self._active_filter
+        if kind == _FILTER_COLLECTION and active_id is not None:
+            remove_from_action = menu.addAction(f"Remove from This Collection{count_text}")
+            remove_from_action.setEnabled(not self._is_read_only)
+            remove_from_action.triggered.connect(
+                lambda _checked=False: self._remove_papers_from_collection(active_id, selected_ids)
+            )
         analyze_action = menu.addAction("Re-analyze with AI")
+        analyze_action.setEnabled(not self._is_read_only)
         analyze_action.triggered.connect(
             lambda _checked=False: self._queue_for_analysis([paper.paper_id])
         )
         menu.addSeparator()
         remove_action = menu.addAction("Remove from Library…")
+        remove_action.setEnabled(not self._is_read_only)
         open_action.triggered.connect(
             lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(paper.file_path))
         )
@@ -846,6 +1494,8 @@ class MainWindow(QMainWindow):
         menu.exec(self._paper_table.viewport().mapToGlobal(position))
 
     def _remove_paper(self, paper: Paper) -> None:
+        if self._refuse_if_read_only():
+            return
         title = paper.title or Path(paper.file_path).stem
         answer = QMessageBox.question(
             self,
@@ -889,6 +1539,8 @@ class MainWindow(QMainWindow):
         papers that look like ones already in the library, and queues the new
         papers for text indexing, AI analysis and DOI lookup.
         """
+        if self._refuse_if_read_only():
+            return
         pdf_paths = collect_pdf_paths(paths)
         if not pdf_paths:
             self._show_status("No PDF files were found there.")
@@ -1037,6 +1689,8 @@ class MainWindow(QMainWindow):
 
     def _tidy_file_names(self, quiet: bool = False) -> None:
         """Rename library PDFs to Author_Year_Title.pdf where the details are known."""
+        if self._is_read_only:
+            return
         renamed_files = self._storage.tidy_file_names(self._database)
         if self._displayed_paper_id in renamed_files:
             self._viewer.document_service.set_file_path(renamed_files[self._displayed_paper_id])
@@ -1223,8 +1877,12 @@ class MainWindow(QMainWindow):
         if not papers:
             self._show_status("There are no references in the list to export.")
             return
+        self._write_bibtex_file(papers, "references.bib")
+
+    def _write_bibtex_file(self, papers: Sequence[Paper], suggested_name: str) -> None:
+        """Ask where to save a .bib file of these references, then write it."""
         file_path, _selected_filter = QFileDialog.getSaveFileName(
-            self, "Export BibTeX", "references.bib", "BibTeX files (*.bib)"
+            self, "Export BibTeX", suggested_name, "BibTeX files (*.bib)"
         )
         if not file_path:
             return
@@ -1234,13 +1892,22 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, APPLICATION_NAME, f"Could not write the file:\n\n{error}")
             return
         count = len(papers)
+        unverified = sum(1 for paper in papers if not paper.metadata_verified)
+        reminder = (
+            f" {unverified} {'has' if unverified == 1 else 'have'} details not marked as verified."
+            if unverified else ""
+        )
         self._show_status(
-            f"Exported {count} reference{'' if count == 1 else 's'} to {Path(file_path).name}."
+            f"Exported {count} reference{'' if count == 1 else 's'} to "
+            f"{Path(file_path).name}.{reminder}",
+            10000,
         )
 
     # ---------------------------------------------------------------- AI filing
 
     def _queue_for_analysis(self, paper_ids: Sequence[int]) -> None:
+        if self._refuse_if_read_only():
+            return
         if not paper_ids:
             self._show_status("There is nothing to analyze.")
             return
@@ -1295,7 +1962,7 @@ class MainWindow(QMainWindow):
 
     def _synchronize_file_locations(self) -> None:
         """With mirroring on, move PDFs so the disk matches the library's folders."""
-        if not self._is_mirroring_enabled():
+        if self._is_read_only or not self._is_mirroring_enabled():
             return
         outcome = self._storage.mirror_folders(self._database)
         if self._displayed_paper_id in outcome.moved_files:
@@ -1319,13 +1986,13 @@ class MainWindow(QMainWindow):
         return [path for path in paths if path.lower().endswith(".pdf") or Path(path).is_dir()]
 
     def dragEnterEvent(self, event) -> None:  # noqa: N802
-        if self._import_paths_from_event(event):
+        if not self._is_read_only and self._import_paths_from_event(event):
             event.acceptProposedAction()
         else:
             event.ignore()
 
     def dragMoveEvent(self, event) -> None:  # noqa: N802
-        if self._import_paths_from_event(event):
+        if not self._is_read_only and self._import_paths_from_event(event):
             event.acceptProposedAction()
         else:
             event.ignore()

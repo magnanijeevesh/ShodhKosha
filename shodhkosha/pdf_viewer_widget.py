@@ -223,6 +223,7 @@ class PdfViewerWidget(QWidget):
         self._preview_points: list[QPointF] = []
         self._search_page: Optional[int] = None
         self._dark_pages = False
+        self._read_only = False  # someone else is editing the library: no annotating
         # Returns stored text for a page whose PDF has none (a scan read by OCR).
         self.page_text_fallback = None
         self._speech = None
@@ -422,12 +423,17 @@ class PdfViewerWidget(QWidget):
             self._zoom_out_button,
             self._zoom_in_button,
             self._fit_width_button,
-            self._delete_page_button,
-            *self._tool_buttons.values(),
-            *self._highlight_buttons,
+            self._tool_buttons[_SELECT_TOOL],
         ):
             control.setEnabled(is_open)
-        self._save_button.setEnabled(is_open and self._document_service.has_unsaved_changes)
+        can_edit = is_open and not self._read_only
+        for control in (
+            self._delete_page_button,
+            *(button for name, button in self._tool_buttons.items() if name != _SELECT_TOOL),
+            *self._highlight_buttons,
+        ):
+            control.setEnabled(can_edit)
+        self._save_button.setEnabled(can_edit and self._document_service.has_unsaved_changes)
         self._read_aloud_button.setEnabled(is_open and self._speech is not None)
         page_count = self._document_service.page_count if is_open else 0
         self._page_count_label.setText(f"of {page_count}" if is_open else "")
@@ -436,6 +442,24 @@ class PdfViewerWidget(QWidget):
         self._page_number_field.setMaximum(max(page_count, 1))
         self._page_number_field.setValue(self._current_page + 1)
         self._page_number_field.blockSignals(False)
+
+    def set_read_only(self, read_only: bool) -> None:
+        """Allow reading, selecting and copying only; no annotations or page edits."""
+        self._read_only = read_only
+        if read_only and self._active_tool != _SELECT_TOOL:
+            self._set_active_tool(_SELECT_TOOL)
+        self._update_controls()
+
+    @property
+    def is_read_only(self) -> bool:
+        return self._read_only
+
+    def _refuse_edit_if_read_only(self) -> bool:
+        if self._read_only:
+            self.status_message.emit(
+                "The library is read-only while someone else is editing it."
+            )
+        return self._read_only
 
     # ----------------------------------------------------------------- document
 
@@ -846,6 +870,8 @@ class PdfViewerWidget(QWidget):
         start = self._drag_start
         self._drag_page = None
 
+        if self._read_only and self._active_tool != _SELECT_TOOL:
+            return
         if self._active_tool == _NOTE_TOOL:
             self._add_sticky_note(page_number, start)
         elif self._active_tool == _TEXT_BOX_TOOL:
@@ -908,6 +934,8 @@ class PdfViewerWidget(QWidget):
     # ---------------------------------------------------------------- annotating
 
     def highlight_selection(self, color_name: str) -> None:
+        if self._refuse_edit_if_read_only():
+            return
         if self._selection_page is None or not self._selected_words:
             self.status_message.emit("Drag over some text first, then click a highlight color.")
             return
@@ -1032,7 +1060,7 @@ class PdfViewerWidget(QWidget):
             menu.addAction("Copy Selected Text").triggered.connect(
                 lambda _checked=False: self.copy_selection()
             )
-            for color_name in HIGHLIGHT_COLORS:
+            for color_name in () if self._read_only else HIGHLIGHT_COLORS:
                 menu.addAction(f"Highlight in {color_name.capitalize()}").triggered.connect(
                     lambda _checked=False, name=color_name: self.highlight_selection(name)
                 )
@@ -1047,16 +1075,19 @@ class PdfViewerWidget(QWidget):
                     lambda _checked=False, text=annotation.note_text, title=label:
                     QMessageBox.information(self, title, text)
                 )
-            menu.addAction(f"Delete {label}").triggered.connect(
-                lambda _checked=False, xref=annotation.xref: self._delete_annotation(
-                    page_number, xref
+            if not self._read_only:
+                menu.addAction(f"Delete {label}").triggered.connect(
+                    lambda _checked=False, xref=annotation.xref: self._delete_annotation(
+                        page_number, xref
+                    )
                 )
-            )
 
         if not menu.isEmpty():
             menu.exec(global_position)
 
     def _delete_annotation(self, page_number: int, xref: int) -> None:
+        if self._refuse_edit_if_read_only():
+            return
         try:
             self._document_service.delete_annotation(page_number, xref)
         except PdfDocumentError as error:
@@ -1067,7 +1098,7 @@ class PdfViewerWidget(QWidget):
     # ------------------------------------------------------- pages and saving
 
     def delete_current_page(self) -> None:
-        if not self._document_service.is_open:
+        if not self._document_service.is_open or self._refuse_edit_if_read_only():
             return
         page_number = self._current_page
         if self._document_service.page_count <= 1:
@@ -1103,6 +1134,8 @@ class PdfViewerWidget(QWidget):
         """
         if not self.has_unsaved_changes:
             return True
+        if self._refuse_edit_if_read_only():
+            return False
         position = self.view_position()
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:

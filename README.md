@@ -9,6 +9,11 @@ An offline academic reference manager for Windows.
   safely into the PDF. Dark pages and read-aloud included.
 - **Study cards** written by the local AI, exportable to Anki.
 - **BibTeX** for one reference or a whole filtered list.
+- **Collections**: nestable groups of references (for example one per
+  manuscript), each exportable as a `.bib` file for Overleaf or any LaTeX project.
+- **Small-group sharing**: keep the library in a shared OneDrive, Dropbox or
+  network folder. One person edits at a time; everyone else gets a read-only
+  view that says who is editing. Automatic backups every session.
 
 Everything runs on your computer. The only internet use is the DOI lookup,
 which sends a paper's DOI to Crossref and can be switched off.
@@ -40,11 +45,46 @@ For scanned PDFs, install Tesseract OCR (optional). ShodhKosha finds it in
 
 ## Where things are kept
 
-    C:\Users\<you>\ShodhKosha Library\
+The library folder is chosen on first run (default `C:\Users\<you>\ShodhKosha Library`)
+and can be changed with **Library > Choose Library Folder**:
+
+    <library folder>\
         library.sqlite3     the database
         papers\             the library's copy of every imported PDF
+        backups\            the last 10 copies of the database, one per editing session
+        library.lock        present while someone is editing (name, computer, heartbeat)
 
-Back up that folder to back up the whole library.
+Back up that folder to back up the whole library. **Library > Restore from
+Backup** puts the database back as it was at an earlier session.
+
+Personal settings (which library to open, your name, light or dark theme) are
+kept outside the library, in `%APPDATA%\ShodhKosha\settings.json`.
+
+## Sharing a library
+
+1. Put the library folder somewhere everyone can reach: a shared OneDrive or
+   Dropbox folder, or a network drive.
+2. Each person runs ShodhKosha, enters their name, and chooses that folder
+   with **Library > Choose Library Folder**.
+3. The first person to open it edits; the status bar says "Editing as <name>".
+   Anyone else gets a read-only view ("Read-only · <name> is editing") and can
+   still browse, search, read, copy BibTeX, export and share PDFs.
+4. Closing ShodhKosha frees the library. Others choose **Library > Reopen
+   Library** to start editing, or to load the newest changes.
+
+If a computer crashes or goes offline while editing, its lock goes stale after
+10 minutes and the next person is offered to take over. There is no server,
+account or password: the lock stops colleagues overwriting each other's work
+by accident; it is not a security boundary.
+
+## Collections
+
+Right-click **Collections** in the sidebar to make one (and subcollections
+inside it). Add references by dragging them onto a collection, or right-click
+a reference > **Add to Collection**; select several with Ctrl or Shift first.
+A reference can be in any number of collections. Right-click a collection >
+**Export to BibTeX** saves exactly its references as a `.bib` file to upload
+to Overleaf.
 
 ## Code layout
 
@@ -57,6 +97,9 @@ Back up that folder to back up the whole library.
 | `theme.py` | Light and dark appearance |
 | `library_database.py` | SQLite schema and all queries |
 | `library_storage.py` | Importing files and mirroring folders on disk |
+| `library_lock.py` | One-editor-at-a-time lock, heartbeat and backups |
+| `library_session.py` | Opening a library read-write or read-only |
+| `app_settings.py` | Per-user settings kept outside the library |
 | `pdf_document_service.py` | PyMuPDF rendering, annotations, safe saving |
 | `paper_analysis.py` | AI prompt, schema and filing rules |
 | `ai_analysis_worker.py` | Background queue for AI analysis |

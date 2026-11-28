@@ -178,20 +178,20 @@ class StudyCardsWidget(QWidget):
     def _on_card_selected(self, *_: object) -> None:
         card = self._selected_card()
         self._answer_view.setPlainText(card.answer if card else "")
-        self._delete_button.setEnabled(card is not None)
+        self._delete_button.setEnabled(card is not None and not self._database.read_only)
 
     def _on_card_double_clicked(self, item: QListWidgetItem) -> None:
         self.page_requested.emit(item.data(_CARD_ROLE).page_number)
 
     def _update_generate_button(self) -> None:
         is_running = self._worker is not None
-        self._generate_button.setEnabled(not is_running)
+        self._generate_button.setEnabled(not is_running and not self._database.read_only)
         self._generate_button.setText("Writing cards…" if is_running else _GENERATE_BUTTON_TEXT)
 
     # --------------------------------------------------------------- generation
 
     def generate_cards(self) -> None:
-        if self._paper is None or self._worker is not None:
+        if self._paper is None or self._worker is not None or self._database.read_only:
             return
         first_page = self._first_page_field.value() - 1
         last_page = max(self._last_page_field.value() - 1, first_page)

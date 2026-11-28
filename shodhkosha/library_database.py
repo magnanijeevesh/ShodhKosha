@@ -6,19 +6,28 @@ No other module should execute SQL directly.
 Threading: a ``LibraryDatabase`` instance must only be used from the thread
 that created it (the GUI thread). Background workers return their results
 through Qt signals and the GUI thread performs the writes.
+
+Sharing: the database uses SQLite's rollback journal (not WAL), so between
+transactions the library is one self-contained file that OneDrive or Dropbox
+can sync whole. A database opened with ``read_only=True`` (because someone
+else holds the library lock) refuses every write with ReadOnlyLibraryError.
+
+File paths of PDFs inside the library folder are stored relative to it, so
+the same library works wherever each person's sync folder happens to be.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Iterable, Iterator, Optional, Sequence, Union
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 ANNOTATION_TYPES = ("highlight", "note", "text")
 
@@ -124,8 +133,28 @@ CREATE TABLE study_cards (
 CREATE INDEX index_study_cards_paper ON study_cards(paper_id);
 """
 
+# Version 3: collections, a nestable tree of hand-picked groups of papers
+# (for example the references of one manuscript). A paper can be in many.
+_SCHEMA_V3_SQL = """
+CREATE TABLE collections (
+    collection_id  INTEGER PRIMARY KEY,
+    name           TEXT NOT NULL,
+    parent_id      INTEGER REFERENCES collections(collection_id) ON DELETE CASCADE,
+    created_at     TEXT NOT NULL
+);
+CREATE INDEX index_collections_parent ON collections(parent_id);
+
+CREATE TABLE collection_items (
+    collection_id  INTEGER NOT NULL REFERENCES collections(collection_id) ON DELETE CASCADE,
+    paper_id       INTEGER NOT NULL REFERENCES papers(paper_id) ON DELETE CASCADE,
+    added_at       TEXT NOT NULL,
+    PRIMARY KEY (collection_id, paper_id)
+) WITHOUT ROWID;
+CREATE INDEX index_collection_items_paper ON collection_items(paper_id);
+"""
+
 # Applied in order; the key is the schema version each script upgrades from.
-_MIGRATIONS = {0: _SCHEMA_SQL, 1: _SCHEMA_V2_SQL}
+_MIGRATIONS = {0: _SCHEMA_SQL, 1: _SCHEMA_V2_SQL, 2: _SCHEMA_V3_SQL}
 _MINIMUM_TITLE_KEY_LENGTH = 20
 
 
@@ -149,11 +178,27 @@ class RecordNotFoundError(LibraryDatabaseError):
     """The requested record does not exist."""
 
 
+class ReadOnlyLibraryError(LibraryDatabaseError):
+    """The library is open read-only because someone else is editing it."""
+
+
+class InvalidCollectionMoveError(LibraryDatabaseError):
+    """A collection cannot be moved inside itself or one of its subcollections."""
+
+
 @dataclass(frozen=True)
 class Folder:
     folder_id: int
     name: str
     paper_count: int = 0
+
+
+@dataclass(frozen=True)
+class Collection:
+    collection_id: int
+    name: str
+    parent_id: Optional[int] = None
+    paper_count: int = 0  # papers directly in this collection
 
 
 @dataclass(frozen=True)
@@ -244,6 +289,7 @@ class PaperFilter:
     folder_id: Optional[int] = None
     unfiled_only: bool = False
     tag_id: Optional[int] = None
+    collection_id: Optional[int] = None  # papers directly in this collection
 
 
 def _current_timestamp() -> str:
@@ -274,24 +320,65 @@ def _build_match_expression(search_text: str) -> str:
 
 
 class LibraryDatabase:
-    """Reference library stored in a single SQLite file."""
+    """Reference library stored in a single SQLite file.
 
-    def __init__(self, database_path: Union[str, Path]) -> None:
+    With ``read_only=True`` the database must already exist and be up to
+    date; every method that would change it raises ReadOnlyLibraryError.
+    ``library_directory`` is the folder PDF paths are relative to; it defaults
+    to the database's own folder and is only needed when reading a copy of
+    the database kept elsewhere.
+    """
+
+    def __init__(
+        self,
+        database_path: Union[str, Path],
+        *,
+        read_only: bool = False,
+        library_directory: Optional[Union[str, Path]] = None,
+    ) -> None:
         self.database_path = str(database_path)
-        if self.database_path != ":memory:":
+        self.read_only = read_only
+        is_in_memory = self.database_path == ":memory:"
+        if library_directory is not None:
+            self._library_directory: Optional[str] = os.path.abspath(str(library_directory))
+        elif is_in_memory:
+            self._library_directory = None
+        else:
+            self._library_directory = os.path.dirname(os.path.abspath(self.database_path))
+        if not is_in_memory:
+            if read_only and not Path(self.database_path).is_file():
+                raise LibraryDatabaseError(
+                    "This library has not been created yet. Open it again once the "
+                    "person editing it has finished and their changes have synced."
+                )
             Path(self.database_path).parent.mkdir(parents=True, exist_ok=True)
         # isolation_level=None: transactions are controlled explicitly below.
         self._connection = sqlite3.connect(self.database_path, isolation_level=None)
         self._connection.row_factory = sqlite3.Row
         self._connection.execute("PRAGMA foreign_keys = ON")
-        self._connection.execute("PRAGMA journal_mode = WAL")
+        if read_only:
+            self._connection.execute("PRAGMA query_only = ON")
+        else:
+            # One self-contained file between writes, which sync services handle safely.
+            self._connection.execute("PRAGMA journal_mode = DELETE")
         self._transaction_depth = 0
-        self._initialize_schema()
+        try:
+            self._initialize_schema()
+            if not read_only:
+                self._make_stored_paths_relative()
+        except BaseException:
+            self._connection.close()
+            raise
 
     # ------------------------------------------------------------------ lifecycle
 
     def close(self) -> None:
         self._connection.close()
+
+    def make_read_only(self) -> None:
+        """Stop all writes from now on, for example after losing the library lock."""
+        self.read_only = True
+        self._connection.execute("PRAGMA query_only = ON")
 
     def __enter__(self) -> "LibraryDatabase":
         return self
@@ -306,6 +393,11 @@ class LibraryDatabase:
                 f"Database schema version {version} is newer than this application "
                 f"supports ({SCHEMA_VERSION})."
             )
+        if version < SCHEMA_VERSION and self.read_only:
+            raise LibraryDatabaseError(
+                "This library was made by an older version of ShodhKosha and must be "
+                "upgraded first. Open it once while nobody else is editing it."
+            )
         # A library made by an older version is upgraded one step at a time.
         while version < SCHEMA_VERSION:
             self._connection.executescript(
@@ -319,6 +411,10 @@ class LibraryDatabase:
 
         Calls may be nested; only the outermost one commits.
         """
+        if self.read_only:
+            raise ReadOnlyLibraryError(
+                "The library is open read-only because someone else is editing it."
+            )
         if self._transaction_depth > 0:
             self._transaction_depth += 1
             try:
@@ -400,6 +496,178 @@ class LibraryDatabase:
             "SELECT paper_id FROM papers WHERE folder_id = ?", (folder_id,)
         ).fetchall()
         return [r["paper_id"] for r in rows]
+
+    # ---------------------------------------------------------------- collections
+
+    def _sibling_name_taken(
+        self, name: str, parent_id: Optional[int], excluding_id: Optional[int] = None
+    ) -> bool:
+        rows = self._connection.execute(
+            "SELECT collection_id, name FROM collections WHERE parent_id IS ?", (parent_id,)
+        ).fetchall()
+        return any(
+            row["name"].casefold() == name.casefold() and row["collection_id"] != excluding_id
+            for row in rows
+        )
+
+    def _require_collection(self, collection_id: int) -> sqlite3.Row:
+        row = self._connection.execute(
+            "SELECT collection_id, name, parent_id FROM collections WHERE collection_id = ?",
+            (collection_id,),
+        ).fetchone()
+        if row is None:
+            raise RecordNotFoundError(f"Collection {collection_id} does not exist.")
+        return row
+
+    def create_collection(self, name: str, parent_id: Optional[int] = None) -> Collection:
+        """Create a collection at the top level, or inside ``parent_id``.
+
+        Names must be unique among siblings (ignoring case); the same name may
+        be used under different parents.
+        """
+        collection_name = _normalize_name(name)
+        with self.transaction():
+            if parent_id is not None:
+                self._require_collection(parent_id)
+            if self._sibling_name_taken(collection_name, parent_id):
+                raise DuplicateNameError(f"Collection '{collection_name}' already exists here.")
+            cursor = self._connection.execute(
+                "INSERT INTO collections (name, parent_id, created_at) VALUES (?, ?, ?)",
+                (collection_name, parent_id, _current_timestamp()),
+            )
+        return Collection(cursor.lastrowid, collection_name, parent_id)
+
+    def get_collection(self, collection_id: int) -> Collection:
+        row = self._require_collection(collection_id)
+        count = self._connection.execute(
+            "SELECT COUNT(*) FROM collection_items WHERE collection_id = ?", (collection_id,)
+        ).fetchone()[0]
+        return Collection(row["collection_id"], row["name"], row["parent_id"], count)
+
+    def list_collections(self) -> list[Collection]:
+        """Every collection, ordered so each parent comes before its children
+        and siblings are sorted by name (a depth-first walk of the tree)."""
+        rows = self._connection.execute(
+            """
+            SELECT c.collection_id, c.name, c.parent_id, COUNT(ci.paper_id) AS paper_count
+            FROM collections c
+            LEFT JOIN collection_items ci ON ci.collection_id = c.collection_id
+            GROUP BY c.collection_id
+            """
+        ).fetchall()
+        children: dict[Optional[int], list[Collection]] = {}
+        for row in rows:
+            collection = Collection(
+                row["collection_id"], row["name"], row["parent_id"], row["paper_count"]
+            )
+            children.setdefault(collection.parent_id, []).append(collection)
+        for siblings in children.values():
+            siblings.sort(key=lambda c: (c.name.casefold(), c.collection_id))
+
+        ordered: list[Collection] = []
+
+        def visit(parent_id: Optional[int]) -> None:
+            for collection in children.get(parent_id, []):
+                ordered.append(collection)
+                visit(collection.collection_id)
+
+        visit(None)
+        return ordered
+
+    def collection_descendant_ids(self, collection_id: int) -> list[int]:
+        """All subcollections of a collection, at any depth (not including itself)."""
+        rows = self._connection.execute(
+            """
+            WITH RECURSIVE descendants(collection_id) AS (
+                SELECT collection_id FROM collections WHERE parent_id = ?
+                UNION
+                SELECT c.collection_id FROM collections c
+                JOIN descendants d ON c.parent_id = d.collection_id
+            )
+            SELECT collection_id FROM descendants
+            """,
+            (collection_id,),
+        ).fetchall()
+        return [row["collection_id"] for row in rows]
+
+    def rename_collection(self, collection_id: int, new_name: str) -> None:
+        collection_name = _normalize_name(new_name)
+        with self.transaction():
+            row = self._require_collection(collection_id)
+            if self._sibling_name_taken(collection_name, row["parent_id"], collection_id):
+                raise DuplicateNameError(f"Collection '{collection_name}' already exists here.")
+            self._connection.execute(
+                "UPDATE collections SET name = ? WHERE collection_id = ?",
+                (collection_name, collection_id),
+            )
+
+    def move_collection(self, collection_id: int, new_parent_id: Optional[int]) -> None:
+        """Move a collection (with everything inside it) under another one,
+        or to the top level with ``None``."""
+        with self.transaction():
+            row = self._require_collection(collection_id)
+            if new_parent_id is not None:
+                self._require_collection(new_parent_id)
+                if new_parent_id == collection_id or new_parent_id in set(
+                    self.collection_descendant_ids(collection_id)
+                ):
+                    raise InvalidCollectionMoveError(
+                        "A collection cannot be moved inside itself."
+                    )
+            if self._sibling_name_taken(row["name"], new_parent_id, collection_id):
+                raise DuplicateNameError(
+                    f"A collection named '{row['name']}' already exists there."
+                )
+            self._connection.execute(
+                "UPDATE collections SET parent_id = ? WHERE collection_id = ?",
+                (new_parent_id, collection_id),
+            )
+
+    def delete_collection(self, collection_id: int) -> None:
+        """Delete a collection and its subcollections. The papers stay in the library."""
+        with self.transaction():
+            self._connection.execute(
+                "DELETE FROM collections WHERE collection_id = ?", (collection_id,)
+            )
+
+    def add_papers_to_collection(self, collection_id: int, paper_ids: Iterable[int]) -> int:
+        """Add papers to a collection. Returns how many were not already in it."""
+        timestamp = _current_timestamp()
+        added = 0
+        with self.transaction():
+            self._require_collection(collection_id)
+            for paper_id in paper_ids:
+                cursor = self._connection.execute(
+                    "INSERT OR IGNORE INTO collection_items (collection_id, paper_id, added_at) "
+                    "SELECT ?, paper_id, ? FROM papers WHERE paper_id = ?",
+                    (collection_id, timestamp, paper_id),
+                )
+                added += cursor.rowcount
+        return added
+
+    def remove_papers_from_collection(self, collection_id: int, paper_ids: Iterable[int]) -> int:
+        """Take papers out of a collection (not out of the library)."""
+        removed = 0
+        with self.transaction():
+            for paper_id in paper_ids:
+                cursor = self._connection.execute(
+                    "DELETE FROM collection_items WHERE collection_id = ? AND paper_id = ?",
+                    (collection_id, paper_id),
+                )
+                removed += cursor.rowcount
+        return removed
+
+    def list_paper_collection_ids(self, paper_id: int) -> list[int]:
+        rows = self._connection.execute(
+            "SELECT collection_id FROM collection_items WHERE paper_id = ? ORDER BY collection_id",
+            (paper_id,),
+        ).fetchall()
+        return [row["collection_id"] for row in rows]
+
+    def list_collection_papers(self, collection_id: int) -> list[Paper]:
+        """The papers directly in a collection, newest first."""
+        self._require_collection(collection_id)
+        return self.search_papers(PaperFilter(collection_id=collection_id))
 
     # ----------------------------------------------------------------------- tags
 
@@ -505,7 +773,7 @@ class LibraryDatabase:
                     publisher,
                     doi,
                     summary,
-                    str(file_path),
+                    self._stored_file_path(file_path),
                     file_hash,
                     folder_id,
                     int(metadata_verified),
@@ -566,6 +834,12 @@ class LibraryDatabase:
                 "WHERE pt.paper_id = p.paper_id AND pt.tag_id = ?)"
             )
             parameters.append(paper_filter.tag_id)
+        if paper_filter.collection_id is not None:
+            conditions.append(
+                "EXISTS (SELECT 1 FROM collection_items ci "
+                "WHERE ci.paper_id = p.paper_id AND ci.collection_id = ?)"
+            )
+            parameters.append(paper_filter.collection_id)
 
         return self._select_papers(" AND ".join(conditions) or "1 = 1", parameters)
 
@@ -630,13 +904,13 @@ class LibraryDatabase:
             if file_hash is None:
                 cursor = self._connection.execute(
                     "UPDATE papers SET file_path = ?, date_modified = ? WHERE paper_id = ?",
-                    (str(file_path), _current_timestamp(), paper_id),
+                    (self._stored_file_path(file_path), _current_timestamp(), paper_id),
                 )
             else:
                 cursor = self._connection.execute(
                     "UPDATE papers SET file_path = ?, file_hash = ?, date_modified = ? "
                     "WHERE paper_id = ?",
-                    (str(file_path), file_hash, _current_timestamp(), paper_id),
+                    (self._stored_file_path(file_path), file_hash, _current_timestamp(), paper_id),
                 )
             if cursor.rowcount == 0:
                 raise RecordNotFoundError(f"Paper {paper_id} does not exist.")
@@ -695,7 +969,7 @@ class LibraryDatabase:
                 publisher=row["publisher"],
                 doi=row["doi"],
                 summary=row["summary"],
-                file_path=row["file_path"],
+                file_path=self._resolved_file_path(row["file_path"]),
                 file_hash=row["file_hash"],
                 folder_id=row["folder_id"],
                 folder_name=row["folder_name"],
@@ -903,6 +1177,63 @@ class LibraryDatabase:
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 (key, str(value)),
             )
+
+    # ------------------------------------------------------------- file locations
+
+    def _stored_file_path(self, file_path: Union[str, Path]) -> str:
+        """How a PDF location is written to the database: relative (with '/')
+        when the file is inside the library folder, otherwise as given."""
+        text = str(file_path)
+        if self._library_directory is None or not os.path.isabs(text):
+            return text
+        absolute_path = os.path.abspath(text)
+        root = self._library_directory.rstrip("\\/")
+        if os.path.normcase(absolute_path).startswith(os.path.normcase(root) + os.sep):
+            return absolute_path[len(root) + 1:].replace(os.sep, "/")
+        return text
+
+    def _resolved_file_path(self, stored_path: str) -> str:
+        """The absolute location of a stored PDF path on this computer."""
+        if self._library_directory is None:
+            return stored_path
+        if not os.path.isabs(stored_path) and not PureWindowsPath(stored_path).is_absolute():
+            return os.path.join(self._library_directory, *stored_path.split("/"))
+        if os.path.exists(stored_path):
+            return stored_path
+        # An absolute path written on another computer: find the same file in
+        # this person's copy of the library, by its place under 'papers'.
+        pure_path = (
+            PureWindowsPath(stored_path) if "\\" in stored_path else PurePosixPath(stored_path)
+        )
+        parts = pure_path.parts
+        folded = [part.casefold() for part in parts]
+        if "papers" in folded:
+            index = len(folded) - 1 - folded[::-1].index("papers")
+            candidate = os.path.join(self._library_directory, *parts[index:])
+            if os.path.exists(candidate):
+                return candidate
+        return stored_path
+
+    def _make_stored_paths_relative(self) -> None:
+        """Rewrite absolute paths of files inside the library as relative ones
+        (libraries created before paths were stored relative)."""
+        if self._library_directory is None:
+            return
+        rows = self._connection.execute("SELECT paper_id, file_path FROM papers").fetchall()
+        updates = []
+        for row in rows:
+            stored = row["file_path"]
+            if not (os.path.isabs(stored) or PureWindowsPath(stored).is_absolute()):
+                continue
+            relative = self._stored_file_path(self._resolved_file_path(stored))
+            if relative != stored and not os.path.isabs(relative):
+                updates.append((relative, row["paper_id"]))
+        if updates:
+            with self.transaction():
+                self._connection.executemany(
+                    # OR IGNORE: a path another record already uses stays as it was.
+                    "UPDATE OR IGNORE papers SET file_path = ? WHERE paper_id = ?", updates
+                )
 
     # --------------------------------------------------------------- search index
 

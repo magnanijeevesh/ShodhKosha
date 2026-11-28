@@ -126,6 +126,21 @@ class MetadataInspectorWidget(QWidget):
 
         self._title_field.returnPressed.connect(self.save_details)
         self._tags_field.returnPressed.connect(self.save_details)
+        self.apply_read_only_state()
+
+    def apply_read_only_state(self) -> None:
+        """While someone else edits the library the details can be read and copied only."""
+        read_only = self._database.read_only
+        for text_field in (
+            self._title_field, self._authors_field, self._year_field, self._journal_field,
+            self._volume_field, self._issue_field, self._pages_field, self._doi_field,
+            self._publisher_field, self._tags_field, self._summary_field,
+        ):
+            text_field.setReadOnly(read_only)
+        for control in (self._folder_field, self._verified_checkbox):
+            control.setEnabled(not read_only)
+        self._save_button.setVisible(not read_only)
+        self._lookup_button.setVisible(not read_only)
 
     def _create_label(self, text: str) -> QLabel:
         label = QLabel(text, self)
@@ -168,7 +183,7 @@ class MetadataInspectorWidget(QWidget):
 
     def look_up_doi_online(self) -> None:
         """Fetch details for the DOI in the form and fill in the other fields."""
-        if self._paper is None or self._lookup_worker is not None:
+        if self._paper is None or self._lookup_worker is not None or self._database.read_only:
             return
         try:
             doi = normalize_doi(self._doi_field.text())
@@ -224,7 +239,7 @@ class MetadataInspectorWidget(QWidget):
     # ------------------------------------------------------------------- saving
 
     def save_details(self) -> None:
-        if self._paper is None:
+        if self._paper is None or self._database.read_only:
             return
         paper_id = self._paper.paper_id
         year_text = self._year_field.text().strip()
