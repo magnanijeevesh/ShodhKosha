@@ -96,10 +96,13 @@ stay separate programs.
 C:\Users\<you>\ShodhKosha Library\
     library.sqlite3     the database
     papers\             the library's copy of every imported PDF
+    markdown\           a Markdown copy of every PDF
+    backups\            copies of the database
 ```
 
 Copy that folder to back up everything. It is separate from the code, so
-updating or reinstalling ShodhKosha does not touch it.
+updating or reinstalling ShodhKosha does not touch it. Your chats are not in it:
+they stay in `%APPDATA%\ShodhKosha`, private to you.
 
 ## Updating
 
@@ -112,12 +115,18 @@ pip install -r requirements.txt
 
 If you use the .exe, build it again after updating.
 
+If several people share a library, update everyone at the same time. A new version
+may upgrade the database (it saves a copy in `backups\` first), and older versions
+cannot open an upgraded library.
+
 ## What uses the internet
 
-Only two things, and both can be avoided:
+Only these things, and all can be avoided:
 
 - **DOI lookup** sends a paper's DOI to Crossref to fetch its details. Turn
   the automatic lookup off under **Tools > Look Up DOIs Automatically**.
+- **Hermes Agent**, if you installed it and choose it in the Chat tab, downloads its
+  own components and checks for its updates. Your papers go only to the local model.
 - **Installing** the programs and the AI model in the steps above.
 
 Reading, searching, annotating, OCR and all AI features run on your PC.

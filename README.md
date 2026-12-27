@@ -7,8 +7,13 @@ An offline academic reference manager for Windows.
 - **Search** every page of every paper, including scanned ones (Tesseract OCR).
 - **Read and annotate**: highlights, notes, text boxes, pen and arrows, saved
   safely into the PDF. Dark pages and read-aloud included.
+- **Markdown** copy of every PDF, ready for Obsidian or any editor.
+- **Chat** with a paper, a collection or the whole library. Answers come from a
+  local Ollama model, or from Hermes Agent limited to your library, and link to
+  the pages they cite.
 - **Study cards** written by the local AI, exportable to Anki.
-- **BibTeX** for one reference or a whole filtered list.
+- **BibTeX** for one reference or a whole filtered list, with citation keys that
+  stay the same once given.
 - **Collections**: nestable groups of references (for example one per
   manuscript), each exportable as a `.bib` file for Overleaf or any LaTeX project.
 - **Small-group sharing**: keep the library in a shared OneDrive, Dropbox or
@@ -16,7 +21,8 @@ An offline academic reference manager for Windows.
   view that says who is editing. Automatic backups every session.
 
 Everything runs on your computer. The only internet use is the DOI lookup,
-which sends a paper's DOI to Crossref and can be switched off.
+which sends a paper's DOI to Crossref and can be switched off, and Hermes Agent
+(optional), which downloads its own components and checks for its updates.
 
 **Full step-by-step instructions: [INSTALL.md](INSTALL.md)**
 
@@ -26,9 +32,13 @@ which sends a paper's DOI to Crossref and can be switched off.
     .venv\Scripts\Activate.ps1
     pip install -r requirements.txt
 
-For AI filing, install Ollama from https://ollama.com and run once:
+For AI filing and chat, install Ollama from https://ollama.com and run once:
 
     ollama pull llama3.2
+
+Any other installed chat model works too: ShodhKosha uses `llama3.2` if it is
+there and otherwise another local model. Choose one yourself under
+**Tools > Choose AI Model** and in the Chat tab.
 
 For scanned PDFs, install Tesseract OCR (optional). ShodhKosha finds it in
 `C:\Program Files\Tesseract-OCR` or on the PATH:
@@ -51,14 +61,20 @@ and can be changed with **Library > Choose Library Folder**:
     <library folder>\
         library.sqlite3     the database
         papers\             the library's copy of every imported PDF
+        markdown\           a Markdown copy of every PDF
         backups\            the last 10 copies of the database, one per editing session
         library.lock        present while someone is editing (name, computer, heartbeat)
 
 Back up that folder to back up the whole library. **Library > Restore from
 Backup** puts the database back as it was at an earlier session.
 
-Personal settings (which library to open, your name, light or dark theme) are
-kept outside the library, in `%APPDATA%\ShodhKosha\settings.json`.
+Personal settings (which library to open, your name, light or dark theme) and
+your chats are kept outside the library, in `%APPDATA%\ShodhKosha` (on a Mac,
+`~/Library/Application Support/ShodhKosha`).
+
+When a new version changes the database format, the old database is first saved
+as `backups\before-upgrade-from-version-N.sqlite3`. **Everyone sharing a library
+must update ShodhKosha together:** older versions cannot open an upgraded library.
 
 ## Sharing a library
 
@@ -86,6 +102,27 @@ A reference can be in any number of collections. Right-click a collection >
 **Export to BibTeX** saves exactly its references as a `.bib` file to upload
 to Overleaf.
 
+## Markdown
+
+New PDFs are converted in the background. For papers already in the library use
+**Tools > Convert All PDFs to Markdown**. Each file starts with the paper's
+details and marks every page with `<!-- page N -->`. A file you edit is yours:
+ShodhKosha no longer updates, renames or deletes it unless you convert it again.
+Equations often come out rough, and scanned PDFs need Tesseract first.
+
+## Chat
+
+The **Chat** tab answers from the pages that best match your question, not from
+whole papers, so ask with specific words and check the linked pages. The first
+word can take half a minute on a laptop.
+
+**Hermes Agent (library only)** appears in the model list if Hermes is installed.
+It searches in several steps and is slower. ShodhKosha gives it a private folder
+of its own (about 750 MB, set up with your first question) and does not touch your
+normal Hermes. It is offered three read-only library tools, and every request it
+makes to the model passes through ShodhKosha, which refuses any other tool: no
+terminal, files or web. It is not available in the Windows .exe build.
+
 ## Code layout
 
 | File | Purpose |
@@ -103,6 +140,12 @@ to Overleaf.
 | `pdf_document_service.py` | PyMuPDF rendering, annotations, safe saving |
 | `paper_analysis.py` | AI prompt, schema and filing rules |
 | `ai_analysis_worker.py` | Background queue for AI analysis |
+| `citation_keys.py` | Permanent citation keys |
+| `markdown_converter.py`, `markdown_library.py`, `markdown_queue.py` | PDF to Markdown, the `markdown` folder, background queue |
+| `local_models.py` | Choosing an installed Ollama model |
+| `library_retrieval.py` | Finding the pages that bear on a question |
+| `library_chat.py`, `chat_widget.py`, `chat_history.py` | Chat prompt and citations, Chat tab, private history |
+| `hermes_assistant.py`, `library_mcp_server.py`, `model_gate.py` | Hermes: private setup, read-only tools, tool gate |
 | `doi_lookup.py`, `doi_lookup_worker.py` | Crossref lookup |
 | `bibtex_formatter.py` | BibTeX entries and .bib export |
 | `text_index_queue.py` | Background full-text indexing and OCR of scans |

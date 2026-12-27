@@ -17,6 +17,7 @@ SCOPE_PAPER = "paper"
 SCOPE_COLLECTION = "collection"
 SCOPE_LIBRARY = "library"
 
+HERMES_CONTEXT_CHARACTERS = 9000  # Hermes can look up more itself
 CONTEXT_CHARACTERS = 18000  # about 5,500 tokens; more makes the first word slow to come
 MAXIMUM_EXCERPT_CHARACTERS = 4500  # a typical page is given whole
 MAXIMUM_PAGES_PER_PAPER = 3  # when several papers are searched
@@ -211,10 +212,17 @@ class LibraryRetriever:
             sources.append(Source(paper_id, page_number, short_label(paper), paper.title, text))
         return sources
 
-    def overview(self, scope: ChatScope, words: Sequence[str]) -> str:
-        """A list of the papers in a collection or library, best matches first."""
-        if scope.kind == SCOPE_PAPER:
+    def overview(self, scope: ChatScope, words: Sequence[str], with_ids: bool = False) -> str:
+        """A list of the papers in a collection or library, best matches first.
+
+        ``with_ids`` adds each paper_id, which the tools of Hermes ask for.
+        """
+        if scope.kind == SCOPE_PAPER and not with_ids:
             return ""
+
+        def number(paper: Paper) -> str:
+            return f" (paper_id {paper.paper_id})" if with_ids else ""
+
         papers = self.papers_in_scope(scope)
 
         def relevance(paper: Paper) -> int:
@@ -226,5 +234,5 @@ class LibraryRetriever:
         if len(listed) < len(papers):
             heading += f"; the {len(listed)} closest to the question are listed"
         return "\n".join(
-            [heading + ":", *(f"- {short_label(paper)}: {paper.title}" for paper in listed)]
+            [heading + ":", *(f"- {short_label(paper)}: {paper.title}{number(paper)}" for paper in listed)]
         )

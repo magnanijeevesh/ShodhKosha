@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import html
-from typing import Callable, Iterator, Optional, Sequence
+from typing import Any, Callable, Iterator, Optional, Sequence
 
 from PyQt6.QtCore import QObject, Qt, QThread, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QTextCharFormat, QTextCursor, QTextDocument
@@ -22,9 +22,24 @@ from PyQt6.QtWidgets import (
 )
 
 from shodhkosha.chat_history import Chat, ChatHistory, ChatMessage
-from shodhkosha.library_chat import ChatRequest, ChatTurn, link_citations, stream_answer
+from shodhkosha.hermes_assistant import (
+    HERMES_CHOICE,
+    HERMES_LABEL,
+    HermesAssistant,
+    find_hermes,
+)
+from shodhkosha.library_chat import (
+    ChatRequest,
+    ChatTurn,
+    cites_a_page,
+    link_citations,
+    page_tags_to_citations,
+    stream_answer,
+)
 from shodhkosha.library_database import Collection, Paper, RecordNotFoundError
 from shodhkosha.library_retrieval import (
+    CONTEXT_CHARACTERS,
+    HERMES_CONTEXT_CHARACTERS,
     SCOPE_COLLECTION,
     SCOPE_LIBRARY,
     SCOPE_PAPER,
@@ -38,6 +53,7 @@ from shodhkosha.paper_analysis import AiError, create_local_client
 
 _REDRAW_INTERVAL_MILLISECONDS = 120
 _STOPPED_NOTE = "stopped"
+_UNCITED_NOTE = "cites no page, so check it yourself"
 
 
 class ChatWorker(QThread):
@@ -45,20 +61,25 @@ class ChatWorker(QThread):
 
     text_received = pyqtSignal(str)
     status_changed = pyqtSignal(str)
+    answer_restarted = pyqtSignal()  # what was written so far was not the answer
+    sources_found = pyqtSignal(object)
     answer_finished = pyqtSignal()
     answer_failed = pyqtSignal(str)
 
     def __init__(
         self,
-        answer: Callable[[], Iterator[tuple[str, str]]],
+        answer: Callable[[], Iterator[tuple[str, Any]]],
+        on_stop: Callable[[], None] = lambda: None,
         parent: Optional[QObject] = None,
     ) -> None:
         super().__init__(parent)
         self._answer = answer
+        self._on_stop = on_stop
         self._is_stopped = False
 
     def stop(self) -> None:
         self._is_stopped = True
+        self._on_stop()
 
     def run(self) -> None:
         try:
@@ -69,10 +90,15 @@ class ChatWorker(QThread):
                     return
                 if kind == "text":
                     self.text_received.emit(text)
+                elif kind == "restart":
+                    self.answer_restarted.emit()
+                elif kind == "sources":
+                    self.sources_found.emit(text)
                 else:
                     self.status_changed.emit("Thinking\u2026" if kind == "thinking" else text)
         except AiError as error:
-            self.answer_failed.emit(str(error))
+            if not self._is_stopped:
+                self.answer_failed.emit(str(error))
         except Exception as error:  # never let a worker thread crash the application
             self.answer_failed.emit(f"The chat failed: {error}")
         else:
@@ -122,6 +148,7 @@ class ChatWidget(QWidget):
         retriever: LibraryRetriever,
         history: ChatHistory,
         model_name: str = AUTOMATIC_MODEL,
+        hermes: Optional[HermesAssistant] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -129,6 +156,7 @@ class ChatWidget(QWidget):
         self._retriever = retriever
         self._history = history
         self._preferred_model = model_name
+        self._hermes = hermes if hermes is not None and find_hermes() else None
         self._paper: Optional[Paper] = None
         self._chat: Optional[Chat] = None
         self._messages: list[ChatMessage] = []
@@ -260,12 +288,35 @@ class ChatWidget(QWidget):
         self._model_field.addItem("Automatic model", AUTOMATIC_MODEL)
         for name in models:
             self._model_field.addItem(name, name)
+        if self._hermes is not None:
+            self._model_field.addItem(HERMES_LABEL, HERMES_CHOICE)
         index = self._model_field.findData(self._preferred_model)
         self._model_field.setCurrentIndex(max(index, 0))
 
     def _on_model_chosen(self) -> None:
+        if self._model_field.currentData() == HERMES_CHOICE and not self._confirm_hermes_setup():
+            self._model_field.setCurrentIndex(
+                max(self._model_field.findData(self._preferred_model), 0)
+            )
+            return
         self._preferred_model = self._model_field.currentData()
         self.model_changed.emit(self._preferred_model)
+
+    def _confirm_hermes_setup(self) -> bool:
+        if self._hermes is None or self._hermes.is_set_up:
+            return True
+        answer = QMessageBox.question(
+            self,
+            "Set Up Hermes",
+            "Hermes will get its own private folder for ShodhKosha, separate from your normal "
+            "Hermes, which is not changed. This downloads Hermes's components once and takes "
+            "about 750 MB.\n\nHere it can only search and read your library: no terminal, "
+            "files or web. It is slower than chatting with the model directly.\n\nSet it up "
+            "with your first question?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Yes,
+        )
+        return answer == QMessageBox.StandardButton.Yes
 
     # ---------------------------------------------------------------------- chats
 
@@ -333,9 +384,12 @@ class ChatWidget(QWidget):
             return
         previous = next((m.content for m in reversed(self._messages) if m.role == "user"), "")
         words = search_words(question, previous)
+        uses_hermes = self._model_field.currentData() == HERMES_CHOICE and self._hermes is not None
         try:
-            sources = self._retriever.find_sources(scope, words)
-            overview = self._retriever.overview(scope, words)
+            sources = self._retriever.find_sources(
+                scope, words, HERMES_CONTEXT_CHARACTERS if uses_hermes else CONTEXT_CHARACTERS
+            )
+            overview = self._retriever.overview(scope, words, with_ids=uses_hermes)
         except RecordNotFoundError:
             self.status_message.emit("That paper is no longer in the library.")
             return
@@ -365,10 +419,21 @@ class ChatWidget(QWidget):
         self._answer_note = self._model_field.currentText()
         count = len(sources)
         self._status = f"Reading {count} page{'' if count == 1 else 's'}\u2026"
-        self._start_worker(lambda: stream_answer(request))
+        if uses_hermes:
+            hermes = self._hermes
+            self._status = "Starting Hermes\u2026"
+            self._start_worker(lambda: hermes.stream(request, scope), hermes.cancel)
+        else:
+            self._start_worker(lambda: stream_answer(request))
 
-    def _start_worker(self, answer: Callable[[], Iterator[tuple[str, str]]]) -> None:
-        worker = ChatWorker(answer, self)
+    def _start_worker(
+        self,
+        answer: Callable[[], Iterator[tuple[str, Any]]],
+        on_stop: Callable[[], None] = lambda: None,
+    ) -> None:
+        worker = ChatWorker(answer, on_stop, self)
+        worker.answer_restarted.connect(self._on_answer_restarted)
+        worker.sources_found.connect(self._on_sources_found)
         worker.text_received.connect(self._on_text_received)
         worker.status_changed.connect(self._on_status_changed)
         worker.answer_finished.connect(self._on_answer_finished)
@@ -389,6 +454,14 @@ class ChatWidget(QWidget):
         self._answer += text
         self._status = ""
         self._schedule_redraw()
+
+    def _on_answer_restarted(self) -> None:
+        if self.sender() is self._worker:
+            self._answer = ""
+
+    def _on_sources_found(self, sources: Sequence[Source]) -> None:
+        if self.sender() is self._worker:
+            self._answer_sources = sources
 
     def _on_status_changed(self, text: str) -> None:
         if self.sender() is not self._worker:
@@ -420,6 +493,7 @@ class ChatWidget(QWidget):
             for signal in (
                 worker.text_received, worker.status_changed,
                 worker.answer_finished, worker.answer_failed,
+                worker.answer_restarted, worker.sources_found,
             ):
                 signal.disconnect()
             # The thread may still be waiting for the model; keep it until it ends.
@@ -427,10 +501,11 @@ class ChatWidget(QWidget):
             worker.finished.connect(lambda: self._release_worker(worker))
             if worker.isFinished():
                 self._release_worker(worker)
-        if self._answer.strip():
-            self._add_message(
-                ChatMessage("assistant", self._answer.strip(), note, tuple(self._answer_sources))
-            )
+        answer = page_tags_to_citations(self._answer, self._answer_sources).strip()
+        if answer:
+            if not cites_a_page(answer, self._answer_sources):
+                note += f" \u00b7 {_UNCITED_NOTE}"
+            self._add_message(ChatMessage("assistant", answer, note, tuple(self._answer_sources)))
         self._answer = ""
         self._status = ""
         self._send_button.setText("Send")
@@ -457,6 +532,8 @@ class ChatWidget(QWidget):
             if thread.isRunning() and not thread.wait(1500):
                 thread.terminate()
                 thread.wait(1500)
+        if self._hermes is not None:
+            self._hermes.close()
         self._history.close()
 
     # -------------------------------------------------------------------- display
@@ -475,7 +552,12 @@ class ChatWidget(QWidget):
         messages = list(self._messages)
         if self._answer:
             messages.append(
-                ChatMessage("assistant", self._answer, self._answer_note, self._answer_sources)
+                ChatMessage(
+                    "assistant",
+                    page_tags_to_citations(self._answer, self._answer_sources),
+                    self._answer_note,
+                    self._answer_sources,
+                )
             )
         for message in messages:
             self._insert_message(cursor, message)

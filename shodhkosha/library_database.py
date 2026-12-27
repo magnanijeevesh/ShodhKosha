@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -1206,20 +1207,30 @@ class LibraryDatabase:
     def rank_pages(
         self, words: Sequence[str], paper_ids: Sequence[int], limit: int
     ) -> list[tuple[int, int]]:
-        """(paper_id, page_number) of pages containing any of the words, best first."""
+        """(paper_id, page_number) of pages containing any of the words, best first.
+
+        A page with more of the different words comes before one that only
+        repeats a single word many times.
+        """
         terms = [f'"{cleaned}"*' for word in words if (cleaned := word.replace('"', "").strip())]
         if not terms or not paper_ids:
             return []
         rows = self._connection.execute(
             """
-            SELECT paper_id, page_number FROM page_search
+            SELECT paper_id, page_number, page_text FROM page_search
             WHERE page_search MATCH ?
               AND paper_id IN (SELECT value FROM json_each(?))
             ORDER BY bm25(page_search) LIMIT ?
             """,
-            (" OR ".join(terms), json.dumps(list(paper_ids)), limit),
+            (" OR ".join(terms), json.dumps(list(paper_ids)), max(limit, 100)),
         ).fetchall()
-        return [(row["paper_id"], row["page_number"]) for row in rows]
+        patterns = [re.compile(rf"\b{re.escape(word)}", re.IGNORECASE) for word in words if word]
+
+        def negative_word_count(row: sqlite3.Row) -> int:
+            return -sum(1 for pattern in patterns if pattern.search(row["page_text"]))
+
+        ranked = sorted(rows, key=negative_word_count)  # stable: ties stay in order of relevance
+        return [(row["paper_id"], row["page_number"]) for row in ranked[:limit]]
 
     def mark_text_indexed(self, paper_id: int, is_indexed: bool) -> None:
         with self.transaction():

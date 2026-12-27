@@ -56,6 +56,7 @@ from shodhkosha.citation_keys import assign_citation_keys
 from shodhkosha.document_panels import AnnotationsPanel, PageHitsPanel
 from shodhkosha.doi_lookup import title_matches_text
 from shodhkosha.doi_lookup_worker import DoiLookupQueue
+from shodhkosha.hermes_assistant import HermesAssistant
 from shodhkosha.library_database import (
     Collection,
     DuplicateNameError,
@@ -622,10 +623,20 @@ class MainWindow(QMainWindow):
             if self._settings_store is not None
             else ":memory:"
         )
+        hermes = (
+            HermesAssistant(
+                self._settings_store.settings_path.with_name("hermes"),
+                self._storage.library_directory,
+                self._database.database_path,
+            )
+            if self._settings_store is not None
+            else None
+        )
         self._chat_panel = ChatWidget(
             LibraryRetriever(self._database, self._markdown_library.read_pages),
             ChatHistory(history_path, self._storage.library_directory),
             self._app_settings.chat_model,
+            hermes,
             self,
         )
         self._chat_panel.page_requested.connect(self._show_cited_page)

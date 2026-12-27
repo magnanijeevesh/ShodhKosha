@@ -17,6 +17,7 @@ from shodhkosha.app_settings import (
 )
 from shodhkosha.library_database import LibraryDatabaseError, ReadOnlyLibraryError
 from shodhkosha.library_lock import LockInfo
+from shodhkosha.library_mcp_server import SERVE_COMMAND, run_server_command
 from shodhkosha.library_session import LibrarySession, open_library_session
 from shodhkosha.library_storage import default_library_directory
 from shodhkosha.main_window import APPLICATION_NAME, MainWindow
@@ -161,6 +162,8 @@ def _open_session(library_directory: Path, display_name: str) -> Optional[Librar
 def main() -> int:
     if sys.argv[1:2] == [CONVERT_COMMAND] and len(sys.argv) == 4:
         return run_conversion_command(sys.argv[2], sys.argv[3])  # a helper process, no window
+    if sys.argv[1:2] == [SERVE_COMMAND] and len(sys.argv) == 3:
+        return run_server_command(sys.argv[2])
 
     application = QApplication(sys.argv)
     application.setApplicationName(APPLICATION_NAME)

@@ -24,6 +24,14 @@ HISTORY_CHARACTERS = 6000
 
 _CITATION = re.compile(r"[\[(]\s*(S\d+(?:\s*(?:,|;|and|&)\s*S\d+)*)\s*[\])]")
 
+_TAG_LIST = r"P\d+:\d+(?:[\s,;]*(?:and\s+)?P\d+:\d+)*"
+_PAGE_TAGS = re.compile(rf"\[\s*{_TAG_LIST}\s*\]")
+# Small models also write [**P1:7**], [**P1:7]** and **[P1:7**].
+_EMPHASISED_TAGS = re.compile(
+    rf"\[(?P<a>[*_]{{1,2}})(?P<in>{_TAG_LIST})(?:(?P=a)\]|\](?P=a))"
+    rf"|(?P<b>[*_]{{1,2}})\[(?P<out>{_TAG_LIST})(?P=b)\]"
+)
+
 SYSTEM_PROMPT = (
     "You are a careful research assistant answering questions about the user's own library "
     "of papers.\n"
@@ -169,6 +177,34 @@ def simplify_math(answer: str) -> str:
     answer = _INLINE_MATH.sub(replace, answer)
     answer = re.sub(r"<sup>([^<]*)</sup>", lambda m: script(m, _SUPERSCRIPTS, "^"), answer)
     return re.sub(r"<sub>([^<]*)</sub>", lambda m: script(m, _SUBSCRIPTS, "_"), answer)
+
+
+def page_tags_to_citations(answer: str, sources: Sequence[Source]) -> str:
+    """Rewrite Hermes's tags, [P1:7] for page 7 of paper 1, as [S2]. Tags of pages
+    it was never given are removed."""
+    numbers = {
+        (source.paper_id, source.page_number + 1): index for index, source in enumerate(sources, 1)
+    }
+
+    def replace(match: re.Match) -> str:
+        found = [
+            numbers.get((int(paper_id), int(page)))
+            for paper_id, page in re.findall(r"P(\d+):(\d+)", match.group(0))
+        ]
+        cited = [f"S{number}" for number in dict.fromkeys(found) if number is not None]
+        return f"[{', '.join(cited)}]" if cited else ""
+
+    answer = _EMPHASISED_TAGS.sub(lambda match: f"[{match['in'] or match['out']}]", answer)
+    return _PAGE_TAGS.sub(replace, answer)
+
+
+def cites_a_page(answer: str, sources: Sequence[Source]) -> bool:
+    """False for an answer that rests on no page it was given."""
+    return any(
+        1 <= int(number) <= len(sources)
+        for match in _CITATION.finditer(answer)
+        for number in re.findall(r"\d+", match.group(1))
+    )
 
 
 def link_citations(answer: str, sources: Sequence[Source]) -> str:

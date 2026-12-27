@@ -18,6 +18,7 @@ from shodhkosha.library_chat import (  # noqa: E402
     ChatTurn,
     build_messages,
     link_citations,
+    page_tags_to_citations,
     recent_history,
     simplify_math,
     stream_answer,
@@ -82,6 +83,11 @@ class RetrievalTests(unittest.TestCase):
         self.assertLessEqual(sum(len(s.text) for s in sources), 8000)
         self.assertIn(20, [s.page_number for s in sources])
         self.assertIn(0, [s.page_number for s in sources])
+
+    def test_page_with_more_of_the_words_comes_first(self) -> None:
+        paper = self._add("Adam", ["beta " * 40, "A good default for beta is 0.999."])
+        ranked = self.database.rank_pages(["default", "beta"], [paper.paper_id], 5)
+        self.assertEqual(ranked[0], (paper.paper_id, 1))
 
     def test_markdown_is_preferred_and_excerpt_finds_the_words(self) -> None:
         retriever = LibraryRetriever(self.database, lambda _id: {1: "| gold | 532 |"})
@@ -223,6 +229,23 @@ class ChatWidgetTests(unittest.TestCase):
         self._wait(lambda: not self.panel._abandoned_workers)
         self.assertEqual(self.panel._messages[-1].content, "First part.")
         self.assertIn("stopped", self.panel._messages[-1].note)
+
+    def test_bold_marks_inside_a_page_tag_are_understood(self) -> None:
+        sources = [Source(2, 1, "Kingma 2015", "Adam")]
+        for tag in ("[P2:2]", "[**P2:2]**", "[**P2:2**]", "**[P2:2**]", "[_P2:2_]"):
+            self.assertEqual(page_tags_to_citations(f"0.999 {tag} yes", sources), "0.999 [S1] yes")
+        self.assertEqual(page_tags_to_citations("**so [P2:2]**", sources), "**so [S1]**")
+
+    def test_answer_without_a_real_page_is_marked(self) -> None:
+        def answer(_request):
+            answer.started.set()
+            yield "text", "I just know it [P1:5] [S9]."
+
+        answer.started = threading.Event()
+        self._ask("What is gold made of?", answer)
+        self._wait(lambda: not self.panel.is_answering)
+        self.assertIn("cites no page", self.panel._messages[-1].note)
+        self.assertNotIn("P1:5", self.panel._view.toPlainText())
 
     def test_failure_is_shown(self) -> None:
         def answer(_request):
