@@ -21,7 +21,7 @@ from PyQt6.QtWidgets import (
 
 from shodhkosha.bibtex_formatter import bibtex_key
 from shodhkosha.citation_keys import assign_citation_keys, normalize_citation_key
-from shodhkosha.doi_lookup import BibliographicRecord, DoiLookupError, normalize_doi
+from shodhkosha.doi_lookup import BibliographicRecord
 from shodhkosha.doi_lookup_worker import DoiLookupWorker
 from shodhkosha.library_database import (
     DuplicateCitationKeyError,
@@ -29,9 +29,16 @@ from shodhkosha.library_database import (
     Paper,
     RecordNotFoundError,
 )
+from shodhkosha.online_lookup import identify
 
-_LOOKUP_BUTTON_TEXT = "Look Up DOI Online"
-_LOOKUP_WAIT_MILLISECONDS = 11000
+_LOOKUP_BUTTON_TEXT = "Look Up Online"
+_LOOKUP_WAIT_MILLISECONDS = 21000
+# BibTeX types offered in the form; others can be typed.
+_ENTRY_TYPES = (
+    "", "article", "inproceedings", "book", "incollection", "phdthesis", "mastersthesis",
+    "techreport", "misc", "unpublished",
+)
+_IDENTIFIER_LABELS = (("eprint", "arXiv"), ("pmid", "PMID"), ("isbn", "ISBN"))
 
 
 def _split_list(text: str, separator: str) -> list[str]:
@@ -50,6 +57,7 @@ class MetadataInspectorWidget(QWidget):
         self._database = database
         self._paper: Optional[Paper] = None
         self._lookup_worker: Optional[DoiLookupWorker] = None
+        self._found_fields: dict[str, str] = {}  # from a lookup, stored on saving
         self._build_interface()
         self.set_paper(None)
 
@@ -69,6 +77,17 @@ class MetadataInspectorWidget(QWidget):
         self._citation_key_field.setToolTip(
             "The key for \\cite{\u2026}. It is fixed when the details are verified or first\n"
             "exported, and only changes if you edit it here."
+        )
+        self._type_field = QComboBox(self)
+        self._type_field.setEditable(True)
+        self._type_field.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self._type_field.addItems(_ENTRY_TYPES)
+        self._type_field.lineEdit().setPlaceholderText("Automatic")
+        self._type_field.setToolTip("The BibTeX entry type")
+        self._doi_field.setPlaceholderText("DOI, arXiv number, PMID or ISBN")
+        self._identifiers_label = self._create_label("")
+        self._identifiers_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
         )
         self._folder_field = QComboBox(self)
         self._folder_field.setEditable(True)
@@ -104,7 +123,7 @@ class MetadataInspectorWidget(QWidget):
         add_pair_row(3, "Volume", self._volume_field, "Issue", self._issue_field)
         add_pair_row(4, "Pages", self._pages_field, "DOI", self._doi_field)
         add_pair_row(5, "Publisher", self._publisher_field, "Folder", self._folder_field)
-        add_wide_row(6, "Cite key", self._citation_key_field)
+        add_pair_row(6, "Cite key", self._citation_key_field, "Type", self._type_field)
         add_wide_row(7, "Tags", self._tags_field)
         grid.addWidget(self._create_label("Summary"), 8, 0, Qt.AlignmentFlag.AlignTop)
         grid.addWidget(self._summary_field, 8, 1, 1, 3)
@@ -119,13 +138,14 @@ class MetadataInspectorWidget(QWidget):
 
         self._lookup_button = QPushButton(_LOOKUP_BUTTON_TEXT, self)
         self._lookup_button.setToolTip(
-            "Fetch the title, authors, journal and pages for this DOI from Crossref.\n"
-            "Uses the internet; only the DOI is sent."
+            "Fetch the details for what is in the DOI field: a DOI, an arXiv number such as\n"
+            "arXiv:1706.03762, PMID:33139868 or an ISBN. Uses the internet; only that is sent."
         )
         self._lookup_button.clicked.connect(self.look_up_doi_online)
 
         footer = QHBoxLayout()
         footer.addWidget(self._verified_checkbox)
+        footer.addWidget(self._identifiers_label)
         footer.addStretch(1)
         footer.addWidget(self._lookup_button)
         footer.addWidget(self._save_button)
@@ -151,7 +171,7 @@ class MetadataInspectorWidget(QWidget):
             self._summary_field,
         ):
             text_field.setReadOnly(read_only)
-        for control in (self._folder_field, self._verified_checkbox):
+        for control in (self._folder_field, self._type_field, self._verified_checkbox):
             control.setEnabled(not read_only)
         self._save_button.setVisible(not read_only)
         self._lookup_button.setVisible(not read_only)
@@ -189,8 +209,19 @@ class MetadataInspectorWidget(QWidget):
         self._tags_field.setText(", ".join(paper.tags) if paper else "")
         self._summary_field.setPlainText(paper.summary if paper else "")
         self._verified_checkbox.setChecked(bool(paper and paper.metadata_verified))
+        self._type_field.setCurrentText(paper.entry_type if paper else "")
+        self._found_fields = {}
+        self._show_identifiers()
         self._title_field.setCursorPosition(0)
         self._update_lookup_button()
+
+    def _show_identifiers(self) -> None:
+        values = {**(self._paper.extra_fields if self._paper else {}), **self._found_fields}
+        self._identifiers_label.setText(
+            " \u00b7 ".join(
+                f"{label} {values[name]}" for name, label in _IDENTIFIER_LABELS if values.get(name)
+            )
+        )
 
     def refresh_citation_key(self) -> None:
         """Show a key that was assigned while this paper was open, for example by
@@ -214,25 +245,34 @@ class MetadataInspectorWidget(QWidget):
         """Fetch details for the DOI in the form and fill in the other fields."""
         if self._paper is None or self._lookup_worker is not None or self._database.read_only:
             return
-        try:
-            doi = normalize_doi(self._doi_field.text())
-        except DoiLookupError as error:
-            self.status_message.emit(str(error))
+        identifier = self._doi_field.text().strip()
+        if not identifier:
+            extras = self._paper.extra_fields
+            identifier = next(
+                (f"{label}:{extras[name]}" for name, label in _IDENTIFIER_LABELS if extras.get(name)),
+                "",
+            )
+        if identify(identifier) is None:
+            self.status_message.emit(
+                "Enter a DOI, arXiv:1706.03762, PMID:33139868 or an ISBN in the DOI field first."
+            )
             self._doi_field.setFocus()
             return
-        self._lookup_worker = DoiLookupWorker(self._paper.paper_id, doi, self)
+        self._lookup_worker = DoiLookupWorker(self._paper.paper_id, identifier, self)
         self._lookup_worker.lookup_succeeded.connect(self._on_lookup_succeeded)
         self._lookup_worker.lookup_failed.connect(self._on_lookup_failed)
         self._lookup_worker.finished.connect(self._on_lookup_finished)
         self._update_lookup_button()
-        self.status_message.emit(f"Looking up {doi} on Crossref\u2026")
+        self.status_message.emit(f"Looking up {identifier}\u2026")
         self._lookup_worker.start()
 
     def _on_lookup_succeeded(self, paper_id: int, record: BibliographicRecord) -> None:
         if self._paper is None or self._paper.paper_id != paper_id:
             self.status_message.emit("DOI lookup finished, but a different reference is open now.")
             return
-        # Only fields Crossref actually returned replace what is in the form.
+        # Only fields that were actually found replace what is in the form.
+        if identify(self._doi_field.text()) and not record.doi:
+            self._doi_field.clear()  # it held an ISBN, which is kept separately
         for field_widget, value in (
             (self._title_field, record.title),
             (self._authors_field, "; ".join(record.authors)),
@@ -247,8 +287,12 @@ class MetadataInspectorWidget(QWidget):
             if value:
                 field_widget.setText(value)
                 field_widget.setCursorPosition(0)
+        if record.entry_type:
+            self._type_field.setCurrentText(record.entry_type)
+        self._found_fields = dict(record.extra_fields)
+        self._show_identifiers()
         self.status_message.emit(
-            "Details filled in from Crossref. Check them, then click Save Details."
+            f"Details filled in from {record.source}. Check them, then click Save Details."
         )
 
     def _on_lookup_failed(self, _paper_id: int, message: str) -> None:
@@ -300,6 +344,8 @@ class MetadataInspectorWidget(QWidget):
             publisher=self._publisher_field.text().strip(),
             summary=self._summary_field.toPlainText().strip(),
             metadata_verified=self._verified_checkbox.isChecked(),
+            entry_type=self._type_field.currentText().strip().casefold(),
+            extra_fields={**self._paper.extra_fields, **self._found_fields},
         )
         folder_id = (
             self._database.get_or_create_folder(folder_name).folder_id if folder_name else None

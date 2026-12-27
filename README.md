@@ -5,6 +5,8 @@ An offline academic reference manager for Windows.
 - **Import** PDFs by drag and drop, file or whole folder, with duplicate detection.
 - **Import .bib and RIS files** from JabRef, Zotero or a publisher, with the PDFs
   they point to. BibTeX fields ShodhKosha does not use are kept for export.
+- **Find papers online** in Crossref, arXiv and PubMed, or add one by DOI, arXiv
+  number, PMID or ISBN, with the free PDF from arXiv.
 - **Find and merge duplicates**, and list references with missing or odd details.
 - **Local AI** summarises, tags and files each paper into folders (Ollama).
 - **Search** every page of every paper, including scanned ones (Tesseract OCR).
@@ -24,9 +26,11 @@ An offline academic reference manager for Windows.
   network folder. One person edits at a time; everyone else gets a read-only
   view that says who is editing. Automatic backups every session.
 
-Everything runs on your computer. The only internet use is the DOI lookup,
-which sends a paper's DOI to Crossref and can be switched off, and Hermes Agent
-(optional), which downloads its own components and checks for its updates.
+Your papers, notes and questions stay on your computer. The internet is used only
+to look up a paper's details from its DOI, arXiv number, PMID or ISBN (automatic
+for new papers, can be switched off), for the searches you make under Find Papers
+Online, and by Hermes Agent (optional), which downloads its own components and
+checks for its updates.
 
 **Full step-by-step instructions: [INSTALL.md](INSTALL.md)**
 
@@ -106,6 +110,14 @@ A reference can be in any number of collections. Right-click a collection >
 **Export to BibTeX** saves exactly its references as a `.bib` file to upload
 to Overleaf.
 
+## Finding papers online
+
+**Find Papers Online** searches Crossref, arXiv and PubMed at once and shows the
+abstract where there is one. Results you already have are marked. **Add with PDF**
+also downloads the PDF of arXiv papers; for others, add the reference and then
+right-click it > **Attach PDF**. If an arXiv paper has been published, the journal's
+details are used and the arXiv number is kept.
+
 ## Import, duplicates and checks
 
 **Tools > Import .bib or RIS File** (or drop the file on the window) adds its
@@ -178,7 +190,8 @@ terminal, files or web. It is not available in the Windows .exe build.
 | `hermes_assistant.py`, `library_mcp_server.py`, `model_gate.py` | Hermes: private setup, read-only tools, tool gate |
 | `bibliography_import.py`, `reference_import.py` | Reading .bib and RIS files, adding them to the library |
 | `library_check.py`, `library_check_dialogs.py` | Duplicates, merging and reference checks |
-| `doi_lookup.py`, `doi_lookup_worker.py` | Crossref lookup |
+| `doi_lookup.py`, `doi_lookup_worker.py` | Crossref lookup and its background queue |
+| `online_lookup.py`, `online_search_dialog.py` | arXiv, PubMed and ISBN lookup, search window |
 | `bibtex_formatter.py` | BibTeX entries and .bib export |
 | `text_index_queue.py` | Background full-text indexing and OCR of scans |
 | `document_panels.py` | Highlights and search-hit lists |

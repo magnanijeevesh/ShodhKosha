@@ -13,6 +13,7 @@ from typing import Callable, Optional, Sequence
 from shodhkosha.bibliography_import import ImportedReference
 from shodhkosha.bibtex_formatter import bibtex_key, make_unique_key
 from shodhkosha.citation_keys import normalize_citation_key
+from shodhkosha.doi_lookup import BibliographicRecord
 from shodhkosha.library_check import title_key
 from shodhkosha.library_database import LibraryDatabase, Paper
 from shodhkosha.library_storage import LibraryStorage, LibraryStorageError
@@ -38,7 +39,25 @@ class ImportReport:
         return list(dict.fromkeys(self.added_ids + self.completed_ids + self.unchanged_ids))
 
 
-class _Index:
+def reference_from_record(record: BibliographicRecord, pdf_path: str = "") -> ImportedReference:
+    """A search result in the form :func:`import_references` takes."""
+    return ImportedReference(
+        entry_type=record.entry_type,
+        title=record.title,
+        authors=list(record.authors),
+        publication_year=record.publication_year,
+        journal=record.journal,
+        volume=record.volume,
+        issue=record.issue,
+        pages=record.pages,
+        publisher=record.publisher,
+        doi=record.doi,
+        extra_fields=dict(record.extra_fields),
+        file_names=[pdf_path] if pdf_path else [],
+    )
+
+
+class LibraryIndex:
     """Finds a reference in the library without reading the library each time."""
 
     def __init__(self, papers: Sequence[Paper]) -> None:
@@ -83,7 +102,7 @@ def import_references(
 ) -> ImportReport:
     """``on_progress`` gets the number of references done; return False to stop."""
     report = ImportReport()
-    index = _Index(database.search_papers())
+    index = LibraryIndex(database.search_papers())
     used_keys = {key.casefold() for key in database.list_citation_keys()}
 
     def give_key(paper: Paper, wanted: str) -> Paper:

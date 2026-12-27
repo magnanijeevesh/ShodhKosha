@@ -1,7 +1,7 @@
 """Fetch a paper's bibliographic details from Crossref using its DOI.
 
-This is the only part of ShodhKosha that uses the internet, and it runs only
-when the user asks for it. Nothing but the DOI is sent.
+Nothing but the DOI is sent. ``online_lookup`` builds on this module for other
+kinds of identifiers and for searching.
 """
 
 from __future__ import annotations
@@ -16,9 +16,11 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Optional
 
+from shodhkosha.bibliography_import import escape_bibtex
+
 CROSSREF_WORKS_URL = "https://api.crossref.org/works/"
 REQUEST_TIMEOUT_SECONDS = 10
-_USER_AGENT = "ShodhKosha/0.1 (desktop reference manager)"
+USER_AGENT = "ShodhKosha/0.1 (desktop reference manager)"
 
 _DOI_PREFIX_PATTERN = re.compile(r"^(https?://(dx\.)?doi\.org/|doi:\s*)", re.IGNORECASE)
 _VALID_DOI_PATTERN = re.compile(r"^10\.\d{4,9}/\S+$")
@@ -28,6 +30,38 @@ _DATE_FIELDS = ("published-print", "published", "issued", "published-online")
 
 class DoiLookupError(Exception):
     """The lookup failed; the message is suitable to show to the user."""
+
+
+class NotFoundOnlineError(DoiLookupError):
+    """The service has no such record."""
+
+
+def fetch(
+    url: str,
+    service_name: str,
+    timeout_seconds: float = REQUEST_TIMEOUT_SECONDS,
+    maximum_bytes: int = 20_000_000,
+) -> bytes:
+    """Download one address. Raises DoiLookupError with a message for the user."""
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout_seconds) as response:
+            content = response.read(maximum_bytes + 1)
+    except urllib.error.HTTPError as error:
+        if error.code == 404:
+            raise NotFoundOnlineError(f"{service_name} has no such record.") from error
+        if error.code == 429:
+            raise DoiLookupError(
+                f"{service_name} is busy or limits how often it can be asked. Try again shortly."
+            ) from error
+        raise DoiLookupError(f"{service_name} returned an error (HTTP {error.code}).") from error
+    except (urllib.error.URLError, socket.timeout, TimeoutError, OSError) as error:
+        raise DoiLookupError(
+            f"Could not reach {service_name}. Check the internet connection and try again."
+        ) from error
+    if len(content) > maximum_bytes:
+        raise DoiLookupError(f"The reply from {service_name} is too large.")
+    return content
 
 
 @dataclass(frozen=True)
@@ -41,6 +75,18 @@ class BibliographicRecord:
     issue: str = ""
     pages: str = ""
     publisher: str = ""
+    entry_type: str = ""  # BibTeX type
+    extra_fields: dict[str, str] = field(default_factory=dict)  # further BibTeX fields
+    source: str = "Crossref"
+    pdf_url: str = ""  # a PDF anyone may download
+
+
+_ENTRY_TYPES = {
+    "journal-article": "article", "proceedings-article": "inproceedings",
+    "book-chapter": "incollection", "book": "book", "monograph": "book", "edited-book": "book",
+    "reference-book": "book", "dissertation": "phdthesis", "report": "techreport",
+    "posted-content": "misc",
+}
 
 
 def normalize_doi(text: str) -> str:
@@ -115,27 +161,27 @@ def parse_crossref_work(work: dict, doi: str = "") -> BibliographicRecord:
         issue=_clean_text(work.get("issue")),
         pages=_clean_text(work.get("page")),
         publisher=_clean_text(work.get("publisher")),
+        entry_type=_ENTRY_TYPES.get(str(work.get("type") or ""), ""),
+        extra_fields=_extra_fields(work),
     )
+
+
+def _extra_fields(work: dict) -> dict[str, str]:
+    abstract = re.sub(r"^Abstract\s*", "", _clean_text(work.get("abstract")), flags=re.IGNORECASE)
+    values = {"abstract": abstract, "isbn": _first_text(work.get("ISBN"))}
+    return {name: escape_bibtex(value) for name, value in values.items() if value}
 
 
 def look_up_doi(doi_text: str, timeout_seconds: float = REQUEST_TIMEOUT_SECONDS) -> BibliographicRecord:
     """Ask Crossref for the details of a DOI. Blocks; call from a worker thread."""
     doi = normalize_doi(doi_text)
-    request = urllib.request.Request(
-        CROSSREF_WORKS_URL + urllib.parse.quote(doi, safe="/"),
-        headers={"User-Agent": _USER_AGENT, "Accept": "application/json"},
-    )
     try:
-        with urllib.request.urlopen(request, timeout=timeout_seconds) as response:
-            payload = json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as error:
-        if error.code == 404:
-            raise DoiLookupError(f"Crossref has no record for the DOI {doi}.") from error
-        raise DoiLookupError(f"Crossref returned an error (HTTP {error.code}).") from error
-    except (urllib.error.URLError, socket.timeout, TimeoutError, OSError) as error:
-        raise DoiLookupError(
-            "Could not reach Crossref. Check the internet connection and try again."
-        ) from error
+        content = fetch(CROSSREF_WORKS_URL + urllib.parse.quote(doi, safe="/"), "Crossref",
+                        timeout_seconds)
+    except NotFoundOnlineError as error:
+        raise DoiLookupError(f"Crossref has no record for the DOI {doi}.") from error
+    try:
+        payload = json.loads(content.decode("utf-8"))
     except ValueError as error:
         raise DoiLookupError("Crossref sent a reply that could not be read.") from error
 

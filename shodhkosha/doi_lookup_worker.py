@@ -7,7 +7,8 @@ from typing import Optional
 
 from PyQt6.QtCore import QObject, QThread, pyqtSignal
 
-from shodhkosha.doi_lookup import DoiLookupError, look_up_doi
+from shodhkosha.doi_lookup import DoiLookupError
+from shodhkosha.online_lookup import look_up_identifier
 
 
 class DoiLookupWorker(QThread):
@@ -23,7 +24,7 @@ class DoiLookupWorker(QThread):
 
     def run(self) -> None:
         try:
-            record = look_up_doi(self._doi_text)
+            record = look_up_identifier(self._doi_text)
         except DoiLookupError as error:
             self.lookup_failed.emit(self._paper_id, str(error))
         except Exception as error:  # never let a worker thread crash the application
@@ -65,7 +66,7 @@ class DoiLookupQueue(QObject):
             self._pending.clear()
             self.message_reported.emit(
                 "No internet connection, so DOIs were not looked up. "
-                "Use Look Up DOI Online later."
+                "Use Look Up Online later."
             )
 
     def _on_worker_finished(self) -> None:
@@ -78,4 +79,4 @@ class DoiLookupQueue(QObject):
         """Call before the window closes."""
         self._pending.clear()
         if self._worker is not None and self._worker.isRunning():
-            self._worker.wait(11000)
+            self._worker.wait(21000)

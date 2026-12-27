@@ -86,10 +86,16 @@ from shodhkosha.markdown_library import MarkdownLibrary
 from shodhkosha.markdown_queue import MarkdownQueue
 from shodhkosha.metadata_inspector_widget import MetadataInspectorWidget
 from shodhkosha.local_models import AUTOMATIC_MODEL, list_local_chat_models
+from shodhkosha.online_lookup import find_arxiv_number
+from shodhkosha.online_search_dialog import OnlineSearchDialog
 from shodhkosha.paper_analysis import create_local_client
 from shodhkosha.pdf_document_service import PdfDocumentError, PdfDocumentService
 from shodhkosha.pdf_viewer_widget import PdfViewerWidget
-from shodhkosha.reference_import import import_references
+from shodhkosha.reference_import import (
+    LibraryIndex,
+    import_references,
+    reference_from_record,
+)
 from shodhkosha.text_index_queue import TextIndexQueue
 from shodhkosha.theme import DARK_THEME, LIGHT_THEME, apply_theme, normalize_theme_name
 
@@ -270,6 +276,7 @@ class MainWindow(QMainWindow):
             session.database_modified_time() if session is not None else None
         )
         self._library_free_reported = False
+        self._record_index: Optional[tuple[int, LibraryIndex]] = None
 
         self.setWindowTitle(APPLICATION_NAME)
         self.setAcceptDrops(True)
@@ -341,6 +348,12 @@ class MainWindow(QMainWindow):
         self._import_bibliography_action.triggered.connect(
             lambda _checked=False: self._choose_bibliography_to_import()
         )
+        self._find_online_action = QAction("Find Papers Online\u2026", self)
+        self._find_online_action.setToolTip(
+            "Search Crossref, arXiv and PubMed, or add a paper by DOI, arXiv number, PMID or ISBN"
+        )
+        self._find_online_action.triggered.connect(lambda _checked=False: self._find_online())
+        self._online_dialog: Optional[OnlineSearchDialog] = None
         self._merge_duplicates_action = QAction("Find and Merge Duplicates\u2026", self)
         self._merge_duplicates_action.triggered.connect(
             lambda _checked=False: self._merge_duplicates()
@@ -360,7 +373,7 @@ class MainWindow(QMainWindow):
         self._tidy_names_action = QAction("Rename Files to Author_Year_Title", self)
         self._tidy_names_action.triggered.connect(lambda _checked=False: self._tidy_file_names())
 
-        self._automatic_lookup_action = QAction("Look Up DOIs Automatically (Uses Internet)", self)
+        self._automatic_lookup_action = QAction("Look Up New Papers Automatically (Uses Internet)", self)
         self._automatic_lookup_action.setCheckable(True)
         self._automatic_lookup_action.setChecked(self._is_automatic_lookup_enabled())
         self._automatic_lookup_action.toggled.connect(self._set_automatic_lookup_enabled)
@@ -483,6 +496,7 @@ class MainWindow(QMainWindow):
 
         toolbar.addAction(self._import_action)
         toolbar.addAction(self._import_folder_action)
+        toolbar.addAction(self._find_online_action)
         toolbar.addAction(self._new_folder_action)
         toolbar.addAction(self._new_collection_action)
 
@@ -732,6 +746,8 @@ class MainWindow(QMainWindow):
         self._markdown_queue.finish_background_work()
         self._doi_queue.finish_background_work()
         self._summary_panel.finish_background_work()
+        if self._online_dialog is not None:
+            self._online_dialog.finish_background_work()
         self._chat_panel.finish_background_work()
         self._inspector.finish_background_work()
         self._viewer.close_document()
@@ -1861,6 +1877,48 @@ class MainWindow(QMainWindow):
         ) or self._database.create_collection(name)
         self._database.add_papers_to_collection(collection.collection_id, paper_ids)
 
+    # ------------------------------------------------------------- finding papers
+
+    def _find_online(self) -> None:
+        if self._online_dialog is None:
+            self._online_dialog = OnlineSearchDialog(
+                self._is_record_in_library, self._add_online_records, self
+            )
+        self._online_dialog.can_add = not self._is_read_only
+        self._online_dialog.show()
+        self._online_dialog.raise_()
+        self._online_dialog._query_field.setFocus()
+
+    def _is_record_in_library(self, record) -> bool:
+        # The index is rebuilt only when the library has changed since the last result.
+        papers = self._database.count_papers()
+        if self._record_index is None or self._record_index[0] != papers:
+            self._record_index = (papers, LibraryIndex(self._database.search_papers()))
+        return self._record_index[1].find(reference_from_record(record)) is not None
+
+    def _add_online_records(self, records: Sequence[tuple]) -> str:
+        """Add search results, given as (record, downloaded PDF or ''). Returns a message."""
+        if self._refuse_if_read_only():
+            return "The library is read-only."
+        report = import_references(
+            self._database, self._storage,
+            [reference_from_record(record, pdf_path) for record, pdf_path in records],
+        )
+        for paper_id in report.added_ids:  # the details come from the publisher or archive
+            paper = self._database.update_paper_metadata(paper_id, metadata_verified=True)
+            assign_citation_keys(self._database, [paper])
+        self._text_index_queue.enqueue(report.attached_ids)
+        self._ai_queue.enqueue(report.attached_ids)
+        if report.paper_ids:
+            self._show_whole_library(report.paper_ids[-1])
+        parts = [f"{len(report.added_ids)} added"]
+        if report.completed_ids or report.unchanged_ids:
+            parts.append(f"{len(report.completed_ids + report.unchanged_ids)} already in the library")
+        if report.attached_ids:
+            count = len(report.attached_ids)
+            parts.append(f"{count} PDF{'' if count == 1 else 's'} saved")
+        return ", ".join(parts) + ". " + " ".join(report.file_problems)
+
     # -------------------------------------------------------- duplicates and checks
 
     def _merge_duplicates(self) -> None:
@@ -1975,13 +2033,27 @@ class MainWindow(QMainWindow):
     def _set_automatic_lookup_enabled(self, enabled: bool) -> None:
         self._database.set_setting(_AUTOMATIC_LOOKUP_SETTING_KEY, "1" if enabled else "0")
         self._show_status(
-            "New papers with a DOI will be looked up on Crossref."
+            "New papers with a DOI or arXiv number will be looked up online."
             if enabled
-            else "Automatic DOI lookup is off. Nothing is sent to the internet on import."
+            else "Automatic lookup is off. Nothing is sent to the internet on import."
         )
 
+    def _look_up_arxiv_paper(self, paper: Paper) -> None:
+        """Papers from arXiv seldom contain a DOI, but have their number on page one."""
+        if (
+            self._is_read_only
+            or paper.metadata_verified
+            or paper.doi
+            or not self._is_automatic_lookup_enabled()
+        ):
+            return
+        first_page = self._database.get_page_texts(paper.paper_id, [0]).get(0, "")
+        number = find_arxiv_number(first_page)
+        if number:
+            self._doi_queue.enqueue(paper.paper_id, f"arXiv:{number}")
+
     def _on_automatic_lookup_succeeded(self, paper_id: int, record) -> None:
-        """Fill in a new paper's details from Crossref, if the record is really its own."""
+        """Fill in a new paper's details from an online record, if the record is really its own."""
         try:
             paper = self._database.get_paper(paper_id)
         except RecordNotFoundError:
@@ -2019,6 +2091,8 @@ class MainWindow(QMainWindow):
             "pages": record.pages,
             "publisher": record.publisher,
             "doi": record.doi,
+            "entry_type": record.entry_type,
+            "extra_fields": {**record.extra_fields, **paper.extra_fields},
         }
         changes = {name: value for name, value in changes.items() if value}
         changes["metadata_verified"] = True
@@ -2029,7 +2103,7 @@ class MainWindow(QMainWindow):
         selected_paper = self._selected_paper()
         is_selected = selected_paper is not None and selected_paper.paper_id == paper_id
         self._refresh_everything(reload_inspector=is_selected)
-        self._show_status(f"Details confirmed from Crossref: \u201c{record.title}\u201d")
+        self._show_status(f"Details confirmed from {record.source}: \u201c{record.title}\u201d")
 
     # --------------------------------------------------------------------- chat
 
@@ -2218,6 +2292,7 @@ class MainWindow(QMainWindow):
         except RecordNotFoundError:
             return
         self._convert_after_indexing(paper)
+        self._look_up_arxiv_paper(paper)
         if ocr_page_count and not paper.summary:
             # A scan has just become readable: let the AI catalogue it now.
             self._ai_queue.enqueue([paper_id])

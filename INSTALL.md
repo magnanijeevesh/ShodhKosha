@@ -123,8 +123,10 @@ cannot open an upgraded library.
 
 Only these things, and all can be avoided:
 
-- **DOI lookup** sends a paper's DOI to Crossref to fetch its details. Turn
-  the automatic lookup off under **Tools > Look Up DOIs Automatically**.
+- **Looking up details** sends a paper's DOI, arXiv number, PubMed number or ISBN
+  to Crossref, arXiv, PubMed or Open Library. For new papers this is automatic;
+  turn it off under **Tools > Look Up New Papers Automatically**.
+- **Find Papers Online** sends the words you type to the services you tick.
 - **Hermes Agent**, if you installed it and choose it in the Chat tab, downloads its
   own components and checks for its updates. Your papers go only to the local model.
 - **Installing** the programs and the AI model in the steps above.
