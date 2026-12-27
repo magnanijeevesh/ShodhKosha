@@ -150,11 +150,15 @@ _LATEX_SYMBOLS = {
     "times": "×", "approx": "≈", "sim": "∼", "propto": "∝", "leq": "≤", "le": "≤",
     "geq": "≥", "ge": "≥", "neq": "≠", "pm": "±", "infty": "∞", "partial": "∂",
     "nabla": "∇", "sum": "∑", "int": "∫", "sqrt": "√", "to": "→", "rightarrow": "→",
+    "leftarrow": "←", "in": "∈", "odot": "⊙", "prod": "∏", "ldots": "…", "cdots": "…",
     "degree": "°", "circ": "°", "hbar": "ħ", "ell": "ℓ",
 }
 _INLINE_MATH = re.compile(r"\$\$?([^$\n]*[\\^_][^$\n]*)\$\$?")
 _SUPERSCRIPTS = str.maketrans("0123456789+-−=()n", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁻⁼⁽⁾ⁿ")
 _SUBSCRIPTS = str.maketrans("0123456789+-−=()", "₀₁₂₃₄₅₆₇₈₉₊₋₋₌₍₎")
+_SUBSCRIPTS.update(str.maketrans("aehijklmnoprstuvx", "ₐₑₕᵢⱼₖₗₘₙₒₚᵣₛₜᵤᵥₓ"))
+_SUPERSCRIPTS.update(str.maketrans("Tt", "ᵀᵗ"))
+_MARKS = {"hat": "\u0302", "bar": "\u0304", "tilde": "\u0303", "vec": "\u20d7", "dot": "\u0307"}
 
 
 def simplify_math(answer: str) -> str:
@@ -167,6 +171,11 @@ def simplify_math(answer: str) -> str:
 
     def replace(match: re.Match) -> str:
         text = re.sub(r"\\(?:text|mathrm|mathbf|left|right)\b", "", match.group(1))
+        text = re.sub(
+            r"\\(hat|bar|tilde|vec|dot)\s*(?:\{\s*(\w)\s*\}|(\w))",
+            lambda m: (m.group(2) or m.group(3)) + _MARKS[m.group(1)],
+            text,
+        )
         text = re.sub(
             r"\\([A-Za-z]+)", lambda m: _LATEX_SYMBOLS.get(m.group(1), m.group(0)), text
         )

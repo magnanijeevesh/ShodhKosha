@@ -9,7 +9,7 @@ Allow about 20 minutes, most of it downloads.
 |---|---|---|
 | Python 3.12 or newer | Running ShodhKosha | Yes |
 | Git | Downloading the code | Yes |
-| Ollama | AI summaries, tags, filing, study cards | Recommended |
+| Ollama | AI summaries, tags, filing, chat | Recommended |
 | Tesseract OCR | Searching scanned PDFs | Optional |
 
 Open **PowerShell** and install them:

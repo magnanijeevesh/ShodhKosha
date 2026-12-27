@@ -229,19 +229,47 @@ class LibraryDatabaseTests(unittest.TestCase):
         self.assertIsNone(self.database.find_similar_paper(title="Short"))
         self.assertIsNone(self.database.find_similar_paper())
 
-    def test_study_cards(self) -> None:
+    def test_deep_summary_is_replaced_and_goes_with_the_paper(self) -> None:
         paper = self._add_sample_paper()
-        added = self.database.add_study_cards(
-            paper.paper_id, [(2, " What is measured? ", "Absorption."), (0, "Which particles?", "Gold.")]
-        )
-        self.assertEqual(len(added), 2)
-        cards = self.database.list_study_cards(paper.paper_id)
-        self.assertEqual([(c.page_number, c.question) for c in cards],
-                         [(0, "Which particles?"), (2, "What is measured?")])
-        self.database.delete_study_card(cards[0].card_id)
-        self.assertEqual(len(self.database.list_study_cards(paper.paper_id)), 1)
+        self.assertIsNone(self.database.get_deep_summary(paper.paper_id))
+        self.database.set_deep_summary(paper.paper_id, "First")
+        self.database.set_deep_summary(paper.paper_id, "Second [p. 2]", "qwen")
+        self.assertEqual(self.database.get_deep_summary(paper.paper_id).content, "Second [p. 2]")
         self.database.delete_paper(paper.paper_id)
-        self.assertEqual(self.database.list_study_cards(paper.paper_id), [])
+        self.assertIsNone(self.database.get_deep_summary(paper.paper_id))
+
+    def test_smart_collections(self) -> None:
+        paper = self._add_sample_paper()
+        other = self.database.add_paper(None, None, title="Other", publication_year=1990)
+        self.database.set_rating([paper.paper_id], 4)
+        self.database.set_reading_status([paper.paper_id], "reading")
+        self.database.set_paper_tags(paper.paper_id, ["gold", "optics"])
+
+        def found(**criteria):
+            return [p.paper_id for p in self.database.search_papers(PaperFilter(**criteria))]
+
+        self.assertEqual(found(minimum_rating=4, reading_status="reading"), [paper.paper_id])
+        self.assertEqual(found(minimum_rating=5), [])
+        self.assertEqual(found(tag_names=("GOLD", "optics")), [paper.paper_id])
+        self.assertEqual(found(tag_names=("gold", "zinc")), [])
+        self.assertEqual(found(year_to=1995, has_pdf=False), [other.paper_id])
+        self.assertEqual(len(found(added_within_days=1)), 2)
+        self.assertEqual(found(reading_status=""), [other.paper_id])
+
+        criteria = PaperFilter(tag_names=("gold",), minimum_rating=3)
+        saved = self.database.save_smart_collection("Best gold", criteria)
+        self.assertEqual(self.database.list_smart_collections(), [saved])
+        self.assertEqual(
+            self.database.search_papers(saved.criteria, PaperFilter(search_text="nothing")), []
+        )
+        with self.assertRaises(DuplicateNameError):
+            self.database.save_smart_collection("best GOLD", criteria)
+        self.database.save_smart_collection("Best", PaperFilter(), saved.smart_id)
+        self.assertEqual(self.database.list_smart_collections()[0].name, "Best")
+        self.database.delete_smart_collection(saved.smart_id)
+        self.assertEqual(self.database.list_smart_collections(), [])
+        with self.assertRaises(ValueError):
+            self.database.set_rating([paper.paper_id], 6)
 
     def test_version_one_library_is_upgraded(self) -> None:
         import sqlite3
@@ -264,7 +292,8 @@ class LibraryDatabaseTests(unittest.TestCase):
                 paper_id = upgraded.list_unindexed_paper_ids()[0]
                 upgraded.replace_page_texts(paper_id, [PageText(0, "legacy text")])
                 self.assertEqual(len(upgraded.search_pages(paper_id, "legacy")), 1)
-                self.assertEqual(upgraded.add_study_cards(paper_id, [(0, "Q", "A")])[0].answer, "A")
+                upgraded.set_deep_summary(paper_id, "Saar", "m")
+                self.assertEqual(upgraded.get_deep_summary(paper_id).content, "Saar")
 
     def test_data_and_settings_persist_on_disk(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

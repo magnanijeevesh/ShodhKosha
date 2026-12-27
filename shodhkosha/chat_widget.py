@@ -118,7 +118,7 @@ class ModelListWorker(QThread):
         self.models_listed.emit(models)
 
 
-class _ConversationView(QTextBrowser):
+class ConversationView(QTextBrowser):
     """Shows text and links only; nothing in an answer is ever fetched."""
 
     def loadResource(self, _kind: int, _url: QUrl):  # noqa: N802
@@ -196,7 +196,7 @@ class ChatWidget(QWidget):
         self._delete_button.setToolTip("Delete this chat")
         self._delete_button.clicked.connect(lambda _checked=False: self._delete_chat())
 
-        self._view = _ConversationView(self)
+        self._view = ConversationView(self)
         self._view.setOpenLinks(False)
         self._view.anchorClicked.connect(self._on_link_clicked)
 

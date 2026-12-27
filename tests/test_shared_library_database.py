@@ -62,7 +62,7 @@ class ReadOnlyDatabaseTests(unittest.TestCase):
             lambda: self.reader.set_setting("theme", "dark"),
             lambda: self.reader.replace_annotations(paper_id, [AnnotationDraft(0, "note", note_text="n")]),
             lambda: self.reader.replace_page_texts(paper_id, [PageText(0, "text")]),
-            lambda: self.reader.add_study_cards(paper_id, [(0, "Q", "A")]),
+            lambda: self.reader.set_deep_summary(paper_id, "text"),
             lambda: self.reader.create_collection("Another"),
             lambda: self.reader.add_papers_to_collection(self.collection.collection_id, [paper_id]),
             lambda: self.reader.delete_collection(self.collection.collection_id),

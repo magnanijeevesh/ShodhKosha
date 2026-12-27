@@ -135,7 +135,8 @@ class UpgradeTests(unittest.TestCase):
                 self.assertEqual(paper.tags, ["gold"])
                 self.assertEqual(paper.citation_key, "")
                 self.assertEqual(database.list_annotations(7)[0].note_text, "my note")
-                self.assertEqual(database.list_study_cards(7)[0].question, "Q")
+                cards = database._connection.execute("SELECT question FROM study_cards").fetchall()
+                self.assertEqual([card["question"] for card in cards], ["Q"])
                 self.assertEqual(database.list_paper_collection_ids(7), [1])
                 self.assertEqual(database.list_unindexed_paper_ids(), [])
                 database.delete_paper(7)  # links still cascade in the rebuilt table

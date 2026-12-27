@@ -11,7 +11,8 @@ An offline academic reference manager for Windows.
 - **Chat** with a paper, a collection or the whole library. Answers come from a
   local Ollama model, or from Hermes Agent limited to your library, and link to
   the pages they cite.
-- **Study cards** written by the local AI, exportable to Anki.
+- **Hinglish summary**: a long, section-by-section scientific summary of a paper
+  written by the local AI, with links to the pages.
 - **BibTeX** for one reference or a whole filtered list, with citation keys that
   stay the same once given.
 - **Collections**: nestable groups of references (for example one per
@@ -110,6 +111,19 @@ details and marks every page with `<!-- page N -->`. A file you edit is yours:
 ShodhKosha no longer updates, renames or deletes it unless you convert it again.
 Equations often come out rough, and scanned PDFs need Tesseract first.
 
+## Hinglish summary
+
+Open a paper and press **Write Summary** in the **Hinglish Summary** tab. The
+local AI reads the whole paper and writes seven sections: overview, background
+and research gap, method, results with numbers, the science behind them,
+limitations, key terms and takeaways. A 15-page paper took about four minutes on
+an M1 Pro with a 9B model; larger models write better Hinglish and make fewer
+mistakes. Each fact links to its page, and numbers that do not occur in the paper
+are listed at the top. Check anything important against the paper.
+
+(This replaced the study cards. Cards made earlier stay in the library file but
+are no longer shown.)
+
 ## Chat
 
 The **Chat** tab answers from the pages that best match your question, not from
@@ -151,7 +165,7 @@ terminal, files or web. It is not available in the Windows .exe build.
 | `text_index_queue.py` | Background full-text indexing and OCR of scans |
 | `document_panels.py` | Highlights and search-hit lists |
 | `annotation_export.py` | Highlights and notes as Markdown |
-| `study_cards.py`, `study_cards_widget.py` | AI study cards and Anki export |
+| `deep_summary.py`, `deep_summary_widget.py` | Long Hinglish summary of a paper |
 | `run_shodhkosha.py` (top folder) | Entry point for building the .exe |
 
 ## License

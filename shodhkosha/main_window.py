@@ -56,6 +56,7 @@ from shodhkosha.citation_keys import assign_citation_keys
 from shodhkosha.document_panels import AnnotationsPanel, PageHitsPanel
 from shodhkosha.doi_lookup import title_matches_text
 from shodhkosha.doi_lookup_worker import DoiLookupQueue
+from shodhkosha.deep_summary_widget import DeepSummaryWidget
 from shodhkosha.hermes_assistant import HermesAssistant
 from shodhkosha.library_database import (
     Collection,
@@ -83,7 +84,6 @@ from shodhkosha.local_models import AUTOMATIC_MODEL, list_local_chat_models
 from shodhkosha.paper_analysis import create_local_client
 from shodhkosha.pdf_document_service import PdfDocumentError, PdfDocumentService
 from shodhkosha.pdf_viewer_widget import PdfViewerWidget
-from shodhkosha.study_cards_widget import StudyCardsWidget
 from shodhkosha.text_index_queue import TextIndexQueue
 from shodhkosha.theme import DARK_THEME, LIGHT_THEME, apply_theme, normalize_theme_name
 
@@ -103,7 +103,7 @@ _SORT_ROLE = Qt.ItemDataRole.UserRole
 _MIRROR_SETTING_KEY = "mirror_folders_on_disk"
 _AUTOMATIC_LOOKUP_SETTING_KEY = "automatic_doi_lookup"
 _AUTOMATIC_MARKDOWN_SETTING_KEY = "automatic_markdown"
-_DETAILS_TAB, _HIGHLIGHTS_TAB, _SEARCH_HITS_TAB, _STUDY_CARDS_TAB, _CHAT_TAB = range(5)
+_DETAILS_TAB, _HIGHLIGHTS_TAB, _SEARCH_HITS_TAB, _SUMMARY_TAB, _CHAT_TAB = range(5)
 _SEARCH_DELAY_MILLISECONDS = 150
 _MAXIMUM_AUTHORS_SHOWN = 3
 
@@ -596,7 +596,6 @@ class MainWindow(QMainWindow):
         self._viewer.status_message.connect(self._show_status)
         self._viewer.document_saved.connect(self._on_document_saved)
         self._viewer.annotations_changed.connect(self._update_annotations_panel)
-        self._viewer.page_changed.connect(self._on_viewer_page_changed)
         self._viewer.page_text_fallback = self._stored_page_text
         self._viewer.set_dark_pages(self._dark_mode_action.isChecked())
         self._inspector = MetadataInspectorWidget(self._database, self)
@@ -613,9 +612,10 @@ class MainWindow(QMainWindow):
         self._annotations_panel.status_message.connect(self._show_status)
         self._page_hits_panel = PageHitsPanel(self)
         self._page_hits_panel.hit_requested.connect(self._show_page_hit)
-        self._study_cards_panel = StudyCardsWidget(self._database, self._viewer.page_text, self)
-        self._study_cards_panel.page_requested.connect(self._viewer.go_to_page)
-        self._study_cards_panel.status_message.connect(self._on_study_cards_message)
+        retriever = LibraryRetriever(self._database, self._markdown_library.read_pages)
+        self._summary_panel = DeepSummaryWidget(self._database, retriever.page_texts, self)
+        self._summary_panel.page_requested.connect(self._show_cited_page)
+        self._summary_panel.status_message.connect(self._show_status)
 
         # Chats are personal: they are kept with the user's settings, not in the library.
         history_path = (
@@ -633,7 +633,7 @@ class MainWindow(QMainWindow):
             else None
         )
         self._chat_panel = ChatWidget(
-            LibraryRetriever(self._database, self._markdown_library.read_pages),
+            retriever,
             ChatHistory(history_path, self._storage.library_directory),
             self._app_settings.chat_model,
             hermes,
@@ -648,7 +648,7 @@ class MainWindow(QMainWindow):
         self._document_tabs.addTab(inspector_scroll_area, "Details")
         self._document_tabs.addTab(self._annotations_panel, "Highlights")
         self._document_tabs.addTab(self._page_hits_panel, "Search Hits")
-        self._document_tabs.addTab(self._study_cards_panel, "Study Cards")
+        self._document_tabs.addTab(self._summary_panel, "Hinglish Summary")
         self._document_tabs.addTab(self._chat_panel, "Chat")
 
         self._document_splitter = QSplitter(Qt.Orientation.Vertical, self)
@@ -702,7 +702,7 @@ class MainWindow(QMainWindow):
         self._text_index_queue.finish_background_work()
         self._markdown_queue.finish_background_work()
         self._doi_queue.finish_background_work()
-        self._study_cards_panel.finish_background_work()
+        self._summary_panel.finish_background_work()
         self._chat_panel.finish_background_work()
         self._inspector.finish_background_work()
         self._viewer.close_document()
@@ -1090,7 +1090,7 @@ class MainWindow(QMainWindow):
         self._change_name_action.setEnabled(self._settings_store is not None)
         self._viewer.set_read_only(read_only)
         self._inspector.apply_read_only_state()
-        self._update_study_cards_panel()
+        self._summary_panel.set_paper(self._displayed_paper())
         self._update_editing_label()
         library_name = self._storage.library_directory.name
         suffix = " (read-only)" if read_only else ""
@@ -1453,16 +1453,6 @@ class MainWindow(QMainWindow):
             self._displayed_paper_id = None
             self._show_status(str(error))
         self._update_document_panels()
-
-    def _on_viewer_page_changed(self, page_number: int) -> None:
-        self._study_cards_panel.set_current_page(page_number)
-
-    def _on_study_cards_message(self, message: str) -> None:
-        self._show_status(message)
-        count = self._study_cards_panel.card_count
-        self._document_tabs.setTabText(
-            _STUDY_CARDS_TAB, f"Study Cards ({count})" if count else "Study Cards"
-        )
 
     def _resolve_unsaved_changes(self) -> bool:
         """Ask what to do with unsaved PDF edits. Returns False if the user cancels."""
@@ -2029,19 +2019,10 @@ class MainWindow(QMainWindow):
         words = [word.strip('"') for word in self._search_field.text().split()]
         self._viewer.show_text_matches(page_number, [word for word in words if word])
 
-    def _update_study_cards_panel(self) -> None:
-        document_service = self._viewer.document_service
-        page_count = document_service.page_count if document_service.is_open else 0
-        self._study_cards_panel.set_paper(self._displayed_paper(), page_count)
-        count = self._study_cards_panel.card_count
-        self._document_tabs.setTabText(
-            _STUDY_CARDS_TAB, f"Study Cards ({count})" if count else "Study Cards"
-        )
-
     def _update_document_panels(self) -> None:
         self._update_annotations_panel()
         self._update_page_hits()
-        self._update_study_cards_panel()
+        self._summary_panel.set_paper(self._displayed_paper())
         self._chat_panel.set_paper(self._displayed_paper())
 
     def _on_paper_indexed(self, paper_id: int, ocr_page_count: int) -> None:
@@ -2240,7 +2221,7 @@ class MainWindow(QMainWindow):
         label, accepted = QInputDialog.getItem(
             self,
             "AI Model",
-            "Model for summaries, filing and study cards:",
+            "Model for summaries and filing:",
             labels,
             labels.index(current_model) if current_model in installed else 0,
             False,

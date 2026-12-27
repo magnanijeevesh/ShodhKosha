@@ -23,14 +23,16 @@ import os
 import re
 import sqlite3
 from contextlib import contextmanager
-from dataclasses import dataclass
-from datetime import datetime, timezone
+from dataclasses import asdict, dataclass, field, fields
+from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Iterable, Iterator, Optional, Sequence, Union
+from typing import Iterable, Iterator, Mapping, Optional, Sequence, Union
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 ANNOTATION_TYPES = ("highlight", "note", "text")
+READING_STATUSES = ("", "to_read", "reading", "read")
+MAXIMUM_RATING = 5
 
 _EDITABLE_PAPER_FIELDS = frozenset(
     {
@@ -45,6 +47,8 @@ _EDITABLE_PAPER_FIELDS = frozenset(
         "doi",
         "summary",
         "metadata_verified",
+        "entry_type",
+        "extra_fields",
     }
 )
 
@@ -114,7 +118,7 @@ CREATE VIRTUAL TABLE paper_search USING fts5(
 """
 
 
-# Version 2: text of every page (for full-text search) and study cards.
+# Version 2: text of every page (for full-text search) and study cards (now unused).
 _SCHEMA_V2_SQL = """
 ALTER TABLE papers ADD COLUMN text_indexed INTEGER NOT NULL DEFAULT 0;
 
@@ -203,8 +207,39 @@ CREATE TABLE markdown_files (
 );
 """
 
+# Version 5: long summaries, reading status and stars, BibTeX entry types with
+# any further BibTeX fields, and smart collections (saved searches). The
+# study_cards table of version 2 is no longer used, but its rows are kept.
+_SCHEMA_V5_SQL = """
+ALTER TABLE papers ADD COLUMN entry_type TEXT NOT NULL DEFAULT '';
+ALTER TABLE papers ADD COLUMN extra_fields_json TEXT NOT NULL DEFAULT '{}';
+ALTER TABLE papers ADD COLUMN reading_status TEXT NOT NULL DEFAULT ''
+    CHECK (reading_status IN ('', 'to_read', 'reading', 'read'));
+ALTER TABLE papers ADD COLUMN rating INTEGER NOT NULL DEFAULT 0
+    CHECK (rating BETWEEN 0 AND 5);
+
+CREATE TABLE deep_summaries (
+    paper_id    INTEGER PRIMARY KEY REFERENCES papers(paper_id) ON DELETE CASCADE,
+    content     TEXT NOT NULL,
+    model_name  TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL
+);
+
+CREATE TABLE smart_collections (
+    smart_id       INTEGER PRIMARY KEY,
+    name           TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    criteria_json  TEXT NOT NULL
+);
+"""
+
 # Applied in order; the key is the schema version each script upgrades from.
-_MIGRATIONS = {0: _SCHEMA_SQL, 1: _SCHEMA_V2_SQL, 2: _SCHEMA_V3_SQL, 3: _SCHEMA_V4_SQL}
+_MIGRATIONS = {
+    0: _SCHEMA_SQL,
+    1: _SCHEMA_V2_SQL,
+    2: _SCHEMA_V3_SQL,
+    3: _SCHEMA_V4_SQL,
+    4: _SCHEMA_V5_SQL,
+}
 _MINIMUM_TITLE_KEY_LENGTH = 20
 
 
@@ -284,6 +319,10 @@ class Paper:
     date_added: str
     date_modified: str
     citation_key: str = ""  # empty until one has been assigned
+    entry_type: str = ""  # BibTeX type such as "inproceedings"; empty: worked out
+    extra_fields: Mapping[str, str] = field(default_factory=dict)  # other BibTeX fields
+    reading_status: str = ""  # one of READING_STATUSES
+    rating: int = 0  # stars, 0 (none) to 5
 
     @property
     def has_pdf(self) -> bool:
@@ -346,12 +385,11 @@ class PageHit:
 
 
 @dataclass(frozen=True)
-class StudyCard:
-    card_id: int
+class DeepSummary:
     paper_id: int
-    page_number: int
-    question: str
-    answer: str
+    content: str  # Markdown with [p. 4] page tags
+    model_name: str
+    created_at: str
 
 
 @dataclass(frozen=True)
@@ -363,6 +401,38 @@ class PaperFilter:
     unfiled_only: bool = False
     tag_id: Optional[int] = None
     collection_id: Optional[int] = None  # papers directly in this collection
+    tag_names: tuple[str, ...] = ()  # every one of these tags
+    reading_status: Optional[str] = None
+    minimum_rating: int = 0
+    year_from: Optional[int] = None
+    year_to: Optional[int] = None
+    has_pdf: Optional[bool] = None
+    is_verified: Optional[bool] = None
+    added_within_days: Optional[int] = None
+
+    def to_json(self) -> str:
+        """Only the criteria that are set, for storing a smart collection."""
+        empty = PaperFilter()
+        return json.dumps(
+            {k: v for k, v in asdict(self).items() if v != getattr(empty, k)}, ensure_ascii=False
+        )
+
+    @classmethod
+    def from_json(cls, text: str) -> "PaperFilter":
+        known = {item.name for item in fields(cls)}
+        values = {k: v for k, v in json.loads(text).items() if k in known}
+        if "tag_names" in values:
+            values["tag_names"] = tuple(values["tag_names"])
+        return cls(**values)
+
+
+@dataclass(frozen=True)
+class SmartCollection:
+    """A saved search: its papers are whatever matches ``criteria`` right now."""
+
+    smart_id: int
+    name: str
+    criteria: PaperFilter
 
 
 def _current_timestamp() -> str:
@@ -857,6 +927,8 @@ class LibraryDatabase:
         folder_id: Optional[int] = None,
         tag_names: Sequence[str] = (),
         metadata_verified: bool = False,
+        entry_type: str = "",
+        extra_fields: Optional[Mapping[str, str]] = None,
     ) -> Paper:
         """Add a PDF to the library. Raises DuplicatePaperError if already present.
 
@@ -873,8 +945,9 @@ class LibraryDatabase:
                 INSERT INTO papers (
                     title, authors_json, publication_year, journal, volume, issue,
                     pages, publisher, doi, summary, file_path, file_hash, folder_id,
-                    metadata_verified, date_added, date_modified
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    metadata_verified, date_added, date_modified, entry_type,
+                    extra_fields_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     title.strip(),
@@ -893,6 +966,8 @@ class LibraryDatabase:
                     int(metadata_verified),
                     timestamp,
                     timestamp,
+                    entry_type,
+                    json.dumps(dict(extra_fields or {}), ensure_ascii=False),
                 ),
             )
             paper_id = cursor.lastrowid
@@ -918,46 +993,75 @@ class LibraryDatabase:
             "SELECT COUNT(*) FROM papers WHERE folder_id IS NULL"
         ).fetchone()[0]
 
-    def search_papers(self, paper_filter: Optional[PaperFilter] = None) -> list[Paper]:
-        """Return papers matching the filter, newest first.
+    def search_papers(self, *paper_filters: Optional[PaperFilter]) -> list[Paper]:
+        """Return papers matching every given filter, newest first.
 
         ``search_text`` matches title, authors, year, folder, tags, summary and
         the text of saved highlights and notes, or the text of any single page
         of the PDF. Every word must match; partial words match from their
         beginning, so results update as the user types.
         """
-        paper_filter = paper_filter or PaperFilter()
         conditions: list[str] = []
         parameters: list[object] = []
+        for paper_filter in paper_filters:
+            if paper_filter is not None:
+                self._add_conditions(paper_filter, conditions, parameters)
+        return self._select_papers(" AND ".join(conditions) or "1 = 1", parameters)
+
+    @staticmethod
+    def _add_conditions(
+        paper_filter: PaperFilter, conditions: list[str], parameters: list[object]
+    ) -> None:
+        def add(condition: str, *values: object) -> None:
+            conditions.append(condition)
+            parameters.extend(values)
 
         match_expression = _build_match_expression(paper_filter.search_text)
         if match_expression:
-            conditions.append(
+            key_text = paper_filter.search_text.strip()
+            add(
                 "(p.paper_id IN (SELECT rowid FROM paper_search WHERE paper_search MATCH ?)"
                 " OR p.paper_id IN (SELECT paper_id FROM page_search WHERE page_search MATCH ?)"
-                " OR substr(p.citation_key, 1, length(?)) = ? COLLATE NOCASE)"
+                " OR substr(p.citation_key, 1, length(?)) = ? COLLATE NOCASE)",
+                match_expression, match_expression, key_text, key_text,
             )
-            key_text = paper_filter.search_text.strip()
-            parameters.extend([match_expression, match_expression, key_text, key_text])
         if paper_filter.unfiled_only:
-            conditions.append("p.folder_id IS NULL")
+            add("p.folder_id IS NULL")
         elif paper_filter.folder_id is not None:
-            conditions.append("p.folder_id = ?")
-            parameters.append(paper_filter.folder_id)
+            add("p.folder_id = ?", paper_filter.folder_id)
         if paper_filter.tag_id is not None:
-            conditions.append(
+            add(
                 "EXISTS (SELECT 1 FROM paper_tags pt "
-                "WHERE pt.paper_id = p.paper_id AND pt.tag_id = ?)"
+                "WHERE pt.paper_id = p.paper_id AND pt.tag_id = ?)",
+                paper_filter.tag_id,
             )
-            parameters.append(paper_filter.tag_id)
+        for tag_name in paper_filter.tag_names:
+            add(
+                "EXISTS (SELECT 1 FROM paper_tags pt JOIN tags t ON t.tag_id = pt.tag_id "
+                "WHERE pt.paper_id = p.paper_id AND t.name = ?)",
+                tag_name,
+            )
         if paper_filter.collection_id is not None:
-            conditions.append(
+            add(
                 "EXISTS (SELECT 1 FROM collection_items ci "
-                "WHERE ci.paper_id = p.paper_id AND ci.collection_id = ?)"
+                "WHERE ci.paper_id = p.paper_id AND ci.collection_id = ?)",
+                paper_filter.collection_id,
             )
-            parameters.append(paper_filter.collection_id)
-
-        return self._select_papers(" AND ".join(conditions) or "1 = 1", parameters)
+        if paper_filter.reading_status is not None:
+            add("p.reading_status = ?", paper_filter.reading_status)
+        if paper_filter.minimum_rating:
+            add("p.rating >= ?", paper_filter.minimum_rating)
+        if paper_filter.year_from is not None:
+            add("p.publication_year >= ?", paper_filter.year_from)
+        if paper_filter.year_to is not None:
+            add("p.publication_year <= ?", paper_filter.year_to)
+        if paper_filter.has_pdf is not None:
+            add(f"p.file_path IS {'NOT ' if paper_filter.has_pdf else ''}NULL")
+        if paper_filter.is_verified is not None:
+            add("p.metadata_verified = ?", int(paper_filter.is_verified))
+        if paper_filter.added_within_days is not None:
+            since = datetime.now(timezone.utc) - timedelta(days=paper_filter.added_within_days)
+            add("p.date_added >= ?", since.isoformat(timespec="seconds"))
 
     def update_paper_metadata(self, paper_id: int, **changes: object) -> Paper:
         """Update bibliographic fields, e.g. ``update_paper_metadata(3, title="...")``."""
@@ -973,6 +1077,9 @@ class LibraryDatabase:
             if field_name == "authors":
                 assignments.append("authors_json = ?")
                 parameters.append(json.dumps(list(value), ensure_ascii=False))  # type: ignore[arg-type]
+            elif field_name == "extra_fields":
+                assignments.append("extra_fields_json = ?")
+                parameters.append(json.dumps(dict(value), ensure_ascii=False))  # type: ignore[call-overload]
             elif field_name == "metadata_verified":
                 assignments.append("metadata_verified = ?")
                 parameters.append(int(bool(value)))
@@ -1011,6 +1118,24 @@ class LibraryDatabase:
                 (_current_timestamp(), paper_id),
             )
             self._refresh_search_index([paper_id])
+
+    def set_reading_status(self, paper_ids: Iterable[int], status: str) -> None:
+        if status not in READING_STATUSES:
+            raise ValueError(f"Unknown reading status: {status}")
+        with self.transaction():
+            self._connection.executemany(
+                "UPDATE papers SET reading_status = ? WHERE paper_id = ?",
+                [(status, paper_id) for paper_id in paper_ids],
+            )
+
+    def set_rating(self, paper_ids: Iterable[int], rating: int) -> None:
+        if not 0 <= rating <= MAXIMUM_RATING:
+            raise ValueError("A rating is 0 to 5 stars.")
+        with self.transaction():
+            self._connection.executemany(
+                "UPDATE papers SET rating = ? WHERE paper_id = ?",
+                [(rating, paper_id) for paper_id in paper_ids],
+            )
 
     def update_paper_file(
         self, paper_id: int, file_path: Union[str, Path], file_hash: Optional[str] = None
@@ -1062,6 +1187,59 @@ class LibraryDatabase:
             self._connection.execute("DELETE FROM papers WHERE paper_id = ?", (paper_id,))
             self._connection.execute("DELETE FROM paper_search WHERE rowid = ?", (paper_id,))
             self._connection.execute("DELETE FROM page_search WHERE paper_id = ?", (paper_id,))
+
+    def merge_papers(self, kept_id: int, other_ids: Sequence[int], **changes: object) -> Paper:
+        """Make several records of the same work one, in ``kept_id``.
+
+        ``changes`` are the details to keep, as for :meth:`update_paper_metadata`,
+        plus ``citation_key`` and ``folder_id``. The kept record gets every tag and
+        collection of the others, the highest rating, and a long summary if it has
+        none. Its PDF, page text and highlights stay its own; those of the others
+        are removed from the database (the caller deals with their files).
+        """
+        citation_key = changes.pop("citation_key", None)
+        folder_id = changes.pop("folder_id", None)
+        others = [self.get_paper(paper_id) for paper_id in other_ids if paper_id != kept_id]
+        kept = self.get_paper(kept_id)
+        extra_fields: dict[str, str] = {}
+        for paper in reversed([kept, *others]):
+            extra_fields.update(paper.extra_fields)
+        keys = [paper.citation_key for paper in [kept, *others] if paper.citation_key]
+        final_key = kept.citation_key if citation_key is None else str(citation_key)
+        old_keys = [key for key in keys if key.casefold() != final_key.casefold()]
+        if old_keys:
+            # biblatex reads this field, so citing with an old key keeps working there.
+            old_keys += [k.strip() for k in extra_fields.get("ids", "").split(",") if k.strip()]
+            extra_fields["ids"] = ", ".join(dict.fromkeys(old_keys))
+        status = max(
+            (paper.reading_status for paper in [kept, *others]), key=READING_STATUSES.index
+        )
+        with self.transaction():
+            for other in others:
+                for table, columns in (
+                    ("paper_tags", "tag_id"),
+                    ("collection_items", "collection_id, added_at"),
+                    ("deep_summaries", "content, model_name, created_at"),
+                ):
+                    self._connection.execute(
+                        f"INSERT OR IGNORE INTO {table} (paper_id, {columns}) "
+                        f"SELECT ?, {columns} FROM {table} WHERE paper_id = ?",
+                        (kept_id, other.paper_id),
+                    )
+                self._connection.execute(
+                    "UPDATE study_cards SET paper_id = ? WHERE paper_id = ?",
+                    (kept_id, other.paper_id),
+                )
+                self.delete_paper(other.paper_id)
+            self.update_paper_metadata(kept_id, **{"extra_fields": extra_fields, **changes})
+            self.set_rating([kept_id], max(paper.rating for paper in [kept, *others]))
+            self.set_reading_status([kept_id], status)
+            if folder_id is not None:
+                self.set_paper_folder(kept_id, folder_id)
+            if citation_key is not None:
+                self.set_citation_key(kept_id, str(citation_key))
+            self._refresh_search_index([kept_id])
+        return self.get_paper(kept_id)
 
     def _replace_paper_tags(self, paper_id: int, tag_names: Iterable[str]) -> None:
         self._connection.execute("DELETE FROM paper_tags WHERE paper_id = ?", (paper_id,))
@@ -1119,6 +1297,10 @@ class LibraryDatabase:
                 date_added=row["date_added"],
                 date_modified=row["date_modified"],
                 citation_key=row["citation_key"] or "",
+                entry_type=row["entry_type"],
+                extra_fields=json.loads(row["extra_fields_json"]),
+                reading_status=row["reading_status"],
+                rating=row["rating"],
             )
             for row in rows
         ]
@@ -1279,37 +1461,62 @@ class LibraryDatabase:
                 ),
             )
 
-    # ---------------------------------------------------------------- study cards
+    # -------------------------------------------------------------- long summaries
 
-    def add_study_cards(
-        self, paper_id: int, cards: Sequence[tuple[int, str, str]]
-    ) -> list[StudyCard]:
-        """Store cards given as (page_number, question, answer)."""
-        timestamp = _current_timestamp()
-        card_ids = []
+    def get_deep_summary(self, paper_id: int) -> Optional[DeepSummary]:
+        row = self._connection.execute(
+            "SELECT * FROM deep_summaries WHERE paper_id = ?", (paper_id,)
+        ).fetchone()
+        return DeepSummary(**dict(row)) if row is not None else None
+
+    def set_deep_summary(self, paper_id: int, content: str, model_name: str = "") -> None:
         with self.transaction():
-            for page_number, question, answer in cards:
-                cursor = self._connection.execute(
-                    "INSERT INTO study_cards (paper_id, page_number, question, answer, created_at) "
-                    "VALUES (?, ?, ?, ?, ?)",
-                    (paper_id, page_number, question.strip(), answer.strip(), timestamp),
-                )
-                card_ids.append(cursor.lastrowid)
-        return [card for card in self.list_study_cards(paper_id) if card.card_id in card_ids]
+            self._connection.execute(
+                "INSERT OR REPLACE INTO deep_summaries (paper_id, content, model_name, created_at) "
+                "VALUES (?, ?, ?, ?)",
+                (paper_id, content, model_name, _current_timestamp()),
+            )
 
-    def list_study_cards(self, paper_id: int) -> list[StudyCard]:
+    # ----------------------------------------------------------- smart collections
+
+    def list_smart_collections(self) -> list[SmartCollection]:
         rows = self._connection.execute(
-            "SELECT * FROM study_cards WHERE paper_id = ? ORDER BY page_number, card_id",
-            (paper_id,),
+            "SELECT * FROM smart_collections ORDER BY name COLLATE NOCASE"
         ).fetchall()
         return [
-            StudyCard(r["card_id"], r["paper_id"], r["page_number"], r["question"], r["answer"])
+            SmartCollection(r["smart_id"], r["name"], PaperFilter.from_json(r["criteria_json"]))
             for r in rows
         ]
 
-    def delete_study_card(self, card_id: int) -> None:
+    def save_smart_collection(
+        self, name: str, criteria: PaperFilter, smart_id: Optional[int] = None
+    ) -> SmartCollection:
+        """Create a smart collection, or change the one with ``smart_id``."""
+        name = _normalize_name(name)
         with self.transaction():
-            self._connection.execute("DELETE FROM study_cards WHERE card_id = ?", (card_id,))
+            taken = self._connection.execute(
+                "SELECT 1 FROM smart_collections WHERE name = ? AND smart_id IS NOT ?",
+                (name, smart_id),
+            ).fetchone()
+            if taken is not None:
+                raise DuplicateNameError(f"A smart collection named \u201c{name}\u201d already exists.")
+            if smart_id is None:
+                smart_id = self._connection.execute(
+                    "INSERT INTO smart_collections (name, criteria_json) VALUES (?, ?)",
+                    (name, criteria.to_json()),
+                ).lastrowid
+            else:
+                self._connection.execute(
+                    "UPDATE smart_collections SET name = ?, criteria_json = ? WHERE smart_id = ?",
+                    (name, criteria.to_json(), smart_id),
+                )
+        return SmartCollection(smart_id, name, criteria)
+
+    def delete_smart_collection(self, smart_id: int) -> None:
+        with self.transaction():
+            self._connection.execute(
+                "DELETE FROM smart_collections WHERE smart_id = ?", (smart_id,)
+            )
 
     # ---------------------------------------------------------------- annotations
 
@@ -1449,7 +1656,7 @@ class LibraryDatabase:
             self._connection.execute("DELETE FROM paper_search WHERE rowid = ?", (paper_id,))
             row = self._connection.execute(
                 """
-                SELECT p.title, p.authors_json, p.publication_year, p.summary,
+                SELECT p.title, p.authors_json, p.publication_year, p.summary, p.extra_fields_json,
                        COALESCE(f.name, '') AS folder_name
                 FROM papers p LEFT JOIN folders f ON f.folder_id = p.folder_id
                 WHERE p.paper_id = ?
@@ -1485,8 +1692,8 @@ class LibraryDatabase:
                     " ".join(json.loads(row["authors_json"])),
                     str(row["publication_year"] or ""),
                     row["folder_name"],
-                    " ".join(tag_names),
-                    row["summary"],
+                    f"{' '.join(tag_names)} {json.loads(row['extra_fields_json']).get('keywords', '')}",
+                    f"{row['summary']} {json.loads(row['extra_fields_json']).get('abstract', '')}",
                     " ".join(annotation_texts),
                 ),
             )
