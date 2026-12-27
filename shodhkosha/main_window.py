@@ -50,6 +50,8 @@ from PyQt6.QtWidgets import (
 from shodhkosha.ai_analysis_worker import MODEL_SETTING_KEY, AiAnalysisQueue
 from shodhkosha.app_settings import AppSettings, AppSettingsStore, normalize_display_name
 from shodhkosha.bibtex_formatter import export_bibtex, format_bibtex_entry
+from shodhkosha.chat_history import CHAT_HISTORY_FILE_NAME, ChatHistory
+from shodhkosha.chat_widget import ChatWidget
 from shodhkosha.citation_keys import assign_citation_keys
 from shodhkosha.document_panels import AnnotationsPanel, PageHitsPanel
 from shodhkosha.doi_lookup import title_matches_text
@@ -65,6 +67,7 @@ from shodhkosha.library_database import (
 )
 from shodhkosha.library_lock import HEARTBEAT_INTERVAL_SECONDS, create_backup, list_backups
 from shodhkosha.library_session import LibrarySession
+from shodhkosha.library_retrieval import LibraryRetriever
 from shodhkosha.library_storage import (
     LibraryStorage,
     LibraryStorageError,
@@ -99,7 +102,7 @@ _SORT_ROLE = Qt.ItemDataRole.UserRole
 _MIRROR_SETTING_KEY = "mirror_folders_on_disk"
 _AUTOMATIC_LOOKUP_SETTING_KEY = "automatic_doi_lookup"
 _AUTOMATIC_MARKDOWN_SETTING_KEY = "automatic_markdown"
-_DETAILS_TAB, _HIGHLIGHTS_TAB, _SEARCH_HITS_TAB, _STUDY_CARDS_TAB = range(4)
+_DETAILS_TAB, _HIGHLIGHTS_TAB, _SEARCH_HITS_TAB, _STUDY_CARDS_TAB, _CHAT_TAB = range(5)
 _SEARCH_DELAY_MILLISECONDS = 150
 _MAXIMUM_AUTHORS_SHOWN = 3
 
@@ -613,12 +616,29 @@ class MainWindow(QMainWindow):
         self._study_cards_panel.page_requested.connect(self._viewer.go_to_page)
         self._study_cards_panel.status_message.connect(self._on_study_cards_message)
 
+        # Chats are personal: they are kept with the user's settings, not in the library.
+        history_path = (
+            self._settings_store.settings_path.with_name(CHAT_HISTORY_FILE_NAME)
+            if self._settings_store is not None
+            else ":memory:"
+        )
+        self._chat_panel = ChatWidget(
+            LibraryRetriever(self._database, self._markdown_library.read_pages),
+            ChatHistory(history_path, self._storage.library_directory),
+            self._app_settings.chat_model,
+            self,
+        )
+        self._chat_panel.page_requested.connect(self._show_cited_page)
+        self._chat_panel.status_message.connect(self._show_status)
+        self._chat_panel.model_changed.connect(self._save_chat_model)
+
         self._document_tabs = QTabWidget(self)
         self._document_tabs.setDocumentMode(True)
         self._document_tabs.addTab(inspector_scroll_area, "Details")
         self._document_tabs.addTab(self._annotations_panel, "Highlights")
         self._document_tabs.addTab(self._page_hits_panel, "Search Hits")
         self._document_tabs.addTab(self._study_cards_panel, "Study Cards")
+        self._document_tabs.addTab(self._chat_panel, "Chat")
 
         self._document_splitter = QSplitter(Qt.Orientation.Vertical, self)
         self._document_splitter.setObjectName("documentSplitter")
@@ -672,6 +692,7 @@ class MainWindow(QMainWindow):
         self._markdown_queue.finish_background_work()
         self._doi_queue.finish_background_work()
         self._study_cards_panel.finish_background_work()
+        self._chat_panel.finish_background_work()
         self._inspector.finish_background_work()
         self._viewer.close_document()
         super().closeEvent(event)
@@ -737,6 +758,7 @@ class MainWindow(QMainWindow):
             add_item(tags_heading, tag.name, tag.paper_count, _FILTER_TAG, tag.tag_id)
 
         self._sidebar.expandAll()
+        self._chat_panel.set_collections(self._database.list_collections())
 
         selected_item = self._find_sidebar_item(self._active_filter)
         if selected_item is None:
@@ -1346,6 +1368,7 @@ class MainWindow(QMainWindow):
         self._is_refreshing_list = False
         self._show_paper(self._selected_paper(), reload_inspector)
         self._update_page_hits()
+        self._chat_panel.set_paper(self._displayed_paper())
 
     def _on_paper_selection_changed(self, *_: object) -> None:
         # While the list is being reloaded the selection is briefly empty;
@@ -1822,6 +1845,28 @@ class MainWindow(QMainWindow):
         self._refresh_everything(reload_inspector=is_selected)
         self._show_status(f"Details confirmed from Crossref: \u201c{record.title}\u201d")
 
+    # --------------------------------------------------------------------- chat
+
+    def _save_chat_model(self, model_name: str) -> None:
+        self._app_settings.chat_model = model_name
+        if self._settings_store is not None:
+            self._settings_store.save(self._app_settings)
+
+    def _show_cited_page(self, paper_id: int, page_number: int) -> None:
+        """Open the paper and page a chat answer refers to."""
+        if paper_id != self._displayed_paper_id:
+            try:
+                self._database.get_paper(paper_id)
+            except RecordNotFoundError:
+                self._show_status("That paper is no longer in the library.")
+                return
+            if self._paper_model.row_of_paper(paper_id) >= 0:
+                self._refresh_paper_list(select_paper_id=paper_id)
+            else:
+                self._show_whole_library(paper_id)
+        if paper_id == self._displayed_paper_id and self._viewer.document_service.is_open:
+            self._viewer.go_to_page(page_number)
+
     # --------------------------------------------------------------- file names
 
     def _tidy_file_names(self, quiet: bool = False) -> None:
@@ -1986,6 +2031,7 @@ class MainWindow(QMainWindow):
         self._update_annotations_panel()
         self._update_page_hits()
         self._update_study_cards_panel()
+        self._chat_panel.set_paper(self._displayed_paper())
 
     def _on_paper_indexed(self, paper_id: int, ocr_page_count: int) -> None:
         if paper_id == self._displayed_paper_id:

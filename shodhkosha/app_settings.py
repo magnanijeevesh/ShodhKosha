@@ -66,6 +66,7 @@ class AppSettings:
     library_directory: str = ""
     display_name: str = ""
     theme: str = ""
+    chat_model: str = ""  # model or assistant used in the Chat tab; empty: automatic
 
     @property
     def has_library_directory(self) -> bool:

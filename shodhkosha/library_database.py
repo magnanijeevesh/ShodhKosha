@@ -1203,6 +1203,24 @@ class LibraryDatabase:
             for row in rows
         ]
 
+    def rank_pages(
+        self, words: Sequence[str], paper_ids: Sequence[int], limit: int
+    ) -> list[tuple[int, int]]:
+        """(paper_id, page_number) of pages containing any of the words, best first."""
+        terms = [f'"{cleaned}"*' for word in words if (cleaned := word.replace('"', "").strip())]
+        if not terms or not paper_ids:
+            return []
+        rows = self._connection.execute(
+            """
+            SELECT paper_id, page_number FROM page_search
+            WHERE page_search MATCH ?
+              AND paper_id IN (SELECT value FROM json_each(?))
+            ORDER BY bm25(page_search) LIMIT ?
+            """,
+            (" OR ".join(terms), json.dumps(list(paper_ids)), limit),
+        ).fetchall()
+        return [(row["paper_id"], row["page_number"]) for row in rows]
+
     def mark_text_indexed(self, paper_id: int, is_indexed: bool) -> None:
         with self.transaction():
             self._connection.execute(
