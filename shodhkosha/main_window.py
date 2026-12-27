@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -11,6 +12,7 @@ from PyQt6.QtCore import (
     QAbstractTableModel,
     QByteArray,
     QEvent,
+    QFile,
     QMimeData,
     QModelIndex,
     QSettings,
@@ -49,15 +51,18 @@ from PyQt6.QtWidgets import (
 
 from shodhkosha.ai_analysis_worker import MODEL_SETTING_KEY, AiAnalysisQueue
 from shodhkosha.app_settings import AppSettings, AppSettingsStore, normalize_display_name
+from shodhkosha.bibliography_import import read_bibliography
 from shodhkosha.bibtex_formatter import export_bibtex, format_bibtex_entry
 from shodhkosha.chat_history import CHAT_HISTORY_FILE_NAME, ChatHistory
 from shodhkosha.chat_widget import ChatWidget
 from shodhkosha.citation_keys import assign_citation_keys
+from shodhkosha.deep_summary_widget import DeepSummaryWidget
 from shodhkosha.document_panels import AnnotationsPanel, PageHitsPanel
 from shodhkosha.doi_lookup import title_matches_text
 from shodhkosha.doi_lookup_worker import DoiLookupQueue
-from shodhkosha.deep_summary_widget import DeepSummaryWidget
 from shodhkosha.hermes_assistant import HermesAssistant
+from shodhkosha.library_check import check_references, find_duplicate_groups, pair_key
+from shodhkosha.library_check_dialogs import MergeDuplicatesDialog, ReferenceProblemsDialog
 from shodhkosha.library_database import (
     Collection,
     DuplicateNameError,
@@ -84,6 +89,7 @@ from shodhkosha.local_models import AUTOMATIC_MODEL, list_local_chat_models
 from shodhkosha.paper_analysis import create_local_client
 from shodhkosha.pdf_document_service import PdfDocumentError, PdfDocumentService
 from shodhkosha.pdf_viewer_widget import PdfViewerWidget
+from shodhkosha.reference_import import import_references
 from shodhkosha.text_index_queue import TextIndexQueue
 from shodhkosha.theme import DARK_THEME, LIGHT_THEME, apply_theme, normalize_theme_name
 
@@ -103,6 +109,8 @@ _SORT_ROLE = Qt.ItemDataRole.UserRole
 _MIRROR_SETTING_KEY = "mirror_folders_on_disk"
 _AUTOMATIC_LOOKUP_SETTING_KEY = "automatic_doi_lookup"
 _AUTOMATIC_MARKDOWN_SETTING_KEY = "automatic_markdown"
+_NOT_DUPLICATES_SETTING_KEY = "not_duplicates"
+_BIBLIOGRAPHY_SUFFIXES = (".bib", ".ris")
 _DETAILS_TAB, _HIGHLIGHTS_TAB, _SEARCH_HITS_TAB, _SUMMARY_TAB, _CHAT_TAB = range(5)
 _SEARCH_DELAY_MILLISECONDS = 150
 _MAXIMUM_AUTHORS_SHOWN = 3
@@ -141,8 +149,8 @@ class _ImportTally:
 
 def _format_authors(authors: Sequence[str]) -> str:
     if len(authors) > _MAXIMUM_AUTHORS_SHOWN:
-        return f"{authors[0]} et al."
-    return ", ".join(authors)
+        return f"{authors[0].strip('{}')} et al."
+    return ", ".join(author.strip("{}") for author in authors)
 
 
 class PaperTableModel(QAbstractTableModel):
@@ -326,6 +334,24 @@ class MainWindow(QMainWindow):
             lambda _checked=False: self._choose_folder_to_import()
         )
 
+        self._import_bibliography_action = QAction("Import .bib or RIS File\u2026", self)
+        self._import_bibliography_action.setToolTip(
+            "Add the references of a BibTeX or RIS file, for example from JabRef or Zotero"
+        )
+        self._import_bibliography_action.triggered.connect(
+            lambda _checked=False: self._choose_bibliography_to_import()
+        )
+        self._merge_duplicates_action = QAction("Find and Merge Duplicates\u2026", self)
+        self._merge_duplicates_action.triggered.connect(
+            lambda _checked=False: self._merge_duplicates()
+        )
+        self._check_references_action = QAction("Check References\u2026", self)
+        self._check_references_action.setToolTip("List references with missing or odd details")
+        self._check_references_action.triggered.connect(
+            lambda _checked=False: self._check_references()
+        )
+        self._problems_dialog: Optional[ReferenceProblemsDialog] = None
+
         self._new_reference_action = QAction("New Reference Without PDF\u2026", self)
         self._new_reference_action.triggered.connect(
             lambda _checked=False: self._create_reference()
@@ -475,7 +501,10 @@ class MainWindow(QMainWindow):
         tools_button.setText("Tools")
         tools_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         tools_menu = QMenu(tools_button)
+        tools_menu.addAction(self._import_bibliography_action)
         tools_menu.addAction(self._new_reference_action)
+        tools_menu.addAction(self._merge_duplicates_action)
+        tools_menu.addAction(self._check_references_action)
         tools_menu.addSeparator()
         tools_menu.addAction(self._analyze_selected_action)
         tools_menu.addAction(self._analyze_missing_action)
@@ -1069,6 +1098,8 @@ class MainWindow(QMainWindow):
         for action in (
             self._import_action,
             self._import_folder_action,
+            self._import_bibliography_action,
+            self._merge_duplicates_action,
             self._new_reference_action,
             self._new_folder_action,
             self._new_collection_action,
@@ -1357,7 +1388,7 @@ class MainWindow(QMainWindow):
             self._list_stack.setCurrentWidget(self._paper_table)
         else:
             if self._database.count_papers() == 0:
-                message = "Your library is empty.\n\nDrop PDF files here, or click Import PDFs."
+                message = "Your library is empty.\n\nDrop PDF, .bib or RIS files here, or click Import PDFs."
             else:
                 message = "No references match."
             self._empty_list_label.setText(message)
@@ -1755,6 +1786,160 @@ class MainWindow(QMainWindow):
             if self._is_automatic_lookup_enabled():
                 for paper in tally.new_papers:
                     self._doi_queue.enqueue(paper.paper_id, paper.doi)
+
+    def _choose_bibliography_to_import(self) -> None:
+        file_paths, _selected_filter = QFileDialog.getOpenFileNames(
+            self, "Import References", "", "BibTeX and RIS files (*.bib *.ris)"
+        )
+        for file_path in file_paths:
+            self.import_bibliography(Path(file_path))
+
+    def import_bibliography(self, path: Path) -> None:
+        """Import the references of a .bib or .ris file, with the PDFs it points to."""
+        if self._refuse_if_read_only():
+            return
+        try:
+            parsed = read_bibliography(path)
+        except OSError as error:
+            QMessageBox.warning(self, APPLICATION_NAME, f"Could not read the file:\n\n{error}")
+            return
+        references = parsed.references
+        if not references:
+            details = "\n".join(parsed.problems[:10])
+            QMessageBox.information(
+                self, APPLICATION_NAME, f"No references were found in {path.name}.\n\n{details}"
+            )
+            return
+        progress = QProgressDialog("Importing references\u2026", "Cancel", 0, len(references), self)
+        progress.setWindowTitle(APPLICATION_NAME)
+        progress.setWindowModality(Qt.WindowModality.WindowModal)
+        progress.setMinimumDuration(700)
+
+        def on_progress(number: int) -> bool:
+            progress.setValue(number)
+            return not progress.wasCanceled()
+
+        report = import_references(self._database, self._storage, references, on_progress)
+        progress.setValue(len(references))
+        if len(report.paper_ids) > 1:
+            self._add_to_named_collection(f"Imported from {path.stem}", report.paper_ids)
+        self._text_index_queue.enqueue(report.attached_ids)
+        self._markdown_library.refresh_details(report.completed_ids)
+        if report.paper_ids:
+            self._show_whole_library(report.paper_ids[0])
+
+        lines = [f"{len(report.added_ids)} added"]
+        if report.completed_ids:
+            lines.append(f"{len(report.completed_ids)} already here, with missing details filled in")
+        if report.unchanged_ids:
+            lines.append(f"{len(report.unchanged_ids)} already here, unchanged")
+        if report.attached_ids:
+            lines.append(f"{len(report.attached_ids)} PDFs copied into the library")
+        self._show_status(f"{path.name}: " + " \u00b7 ".join(lines), 15000)
+        notes = []
+        if report.changed_keys:
+            notes.append("Citation keys that were taken or not usable, and their new ones:")
+            notes += [f"  {wanted} \u2192 {given}" for wanted, given in report.changed_keys]
+        if report.file_problems:
+            notes += ["PDFs that could not be attached:"]
+            notes += [f"  {problem}" for problem in report.file_problems]
+        if parsed.problems:
+            notes += ["Problems in the file:"] + [f"  {problem}" for problem in parsed.problems]
+        if notes:
+            message_box = QMessageBox(self)
+            message_box.setIcon(QMessageBox.Icon.Information)
+            message_box.setWindowTitle(APPLICATION_NAME)
+            message_box.setText(f"{path.name} was imported: {', '.join(lines)}.")
+            message_box.setInformativeText("Some things need a look. Show Details lists them.")
+            message_box.setDetailedText("\n".join(notes))
+            message_box.exec()
+
+    def _add_to_named_collection(self, name: str, paper_ids: Sequence[int]) -> None:
+        collection = next(
+            (c for c in self._database.list_collections() if c.parent_id is None and c.name == name),
+            None,
+        ) or self._database.create_collection(name)
+        self._database.add_papers_to_collection(collection.collection_id, paper_ids)
+
+    # -------------------------------------------------------- duplicates and checks
+
+    def _merge_duplicates(self) -> None:
+        if self._refuse_if_read_only() or not self._resolve_unsaved_changes():
+            return
+        ignored = set(json.loads(self._database.get_setting(_NOT_DUPLICATES_SETTING_KEY, "[]")))
+        groups = find_duplicate_groups(self._database.search_papers(), ignored)
+        if not groups:
+            self._show_status("No duplicates were found.")
+            return
+        dialog = MergeDuplicatesDialog(
+            groups,
+            lambda paper_id: len(self._database.list_annotations(paper_id)),
+            self._merge_papers,
+            self._remember_not_duplicates,
+            self,
+        )
+        dialog.exec()
+        dialog.deleteLater()
+        self._refresh_everything()
+
+    def _remember_not_duplicates(self, paper_ids: Sequence[int]) -> None:
+        pairs = set(json.loads(self._database.get_setting(_NOT_DUPLICATES_SETTING_KEY, "[]")))
+        pairs.update(pair_key(a, b) for a in paper_ids for b in paper_ids if a != b)
+        self._database.set_setting(_NOT_DUPLICATES_SETTING_KEY, json.dumps(sorted(pairs)))
+
+    def _merge_papers(self, kept_id: int, other_ids: list[int], changes: dict) -> bool:
+        if self._refuse_if_read_only():
+            return False
+        others = [self._database.get_paper(paper_id) for paper_id in other_ids]
+        # Looked up first: these records go with the papers.
+        markdown_paths = [
+            self._markdown_library.path_for(paper_id)
+            for paper_id in other_ids
+            if not self._markdown_library.is_edited(paper_id)
+        ]
+        if self._displayed_paper_id in other_ids:
+            self._viewer.close_document()
+            self._displayed_paper_id = None
+        try:
+            self._database.merge_papers(kept_id, other_ids, **changes)
+        except Exception as error:  # nothing was changed
+            QMessageBox.warning(self, APPLICATION_NAME, f"Could not merge:\n\n{error}")
+            return False
+        for path in markdown_paths:
+            if path is not None:
+                path.unlink(missing_ok=True)
+        left_behind = [
+            paper.file_path for paper in others
+            if paper.has_pdf and Path(paper.file_path).exists()
+            and not QFile.moveToTrash(paper.file_path)[0]
+        ]
+        self._markdown_library.refresh_details([kept_id])
+        if left_behind:
+            QMessageBox.information(
+                self,
+                APPLICATION_NAME,
+                "Merged. These PDFs could not be moved to the trash and are still in the "
+                "library folder:\n\n" + "\n".join(left_behind),
+            )
+        else:
+            self._show_status(f"Merged {len(others) + 1} references into one.")
+        return True
+
+    def _check_references(self) -> None:
+        if self._problems_dialog is None:
+            self._problems_dialog = ReferenceProblemsDialog(self)
+            self._problems_dialog.paper_requested.connect(self._open_reference)
+        self._problems_dialog.set_problems(check_references(self._database.search_papers()))
+        self._problems_dialog.show()
+        self._problems_dialog.raise_()
+
+    def _open_reference(self, paper_id: int) -> None:
+        """Select a reference in the list, wherever it is filed, and show its details."""
+        if self._paper_model.row_of_paper(paper_id) >= 0:
+            self._refresh_paper_list(select_paper_id=paper_id)
+        else:
+            self._show_whole_library(paper_id)
+        self._document_tabs.setCurrentIndex(_DETAILS_TAB)
 
     def _import_batch(
         self, pdf_paths: Sequence[Path], tally: "_ImportTally", allow_similar: bool
@@ -2276,7 +2461,8 @@ class MainWindow(QMainWindow):
         if not mime_data.hasUrls():
             return []
         paths = [url.toLocalFile() for url in mime_data.urls() if url.isLocalFile()]
-        return [path for path in paths if path.lower().endswith(".pdf") or Path(path).is_dir()]
+        suffixes = (".pdf", *_BIBLIOGRAPHY_SUFFIXES)
+        return [path for path in paths if path.lower().endswith(suffixes) or Path(path).is_dir()]
 
     def dragEnterEvent(self, event) -> None:  # noqa: N802
         if not self._is_read_only and self._import_paths_from_event(event):
@@ -2294,6 +2480,11 @@ class MainWindow(QMainWindow):
         paths = self._import_paths_from_event(event)
         if paths:
             event.acceptProposedAction()
-            self.import_files(paths)
+            bibliographies = [p for p in paths if p.lower().endswith(_BIBLIOGRAPHY_SUFFIXES)]
+            others = [path for path in paths if path not in bibliographies]
+            if others:
+                self.import_files(others)
+            for path in bibliographies:
+                self.import_bibliography(Path(path))
         else:
             event.ignore()

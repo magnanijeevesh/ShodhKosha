@@ -3,6 +3,9 @@
 An offline academic reference manager for Windows.
 
 - **Import** PDFs by drag and drop, file or whole folder, with duplicate detection.
+- **Import .bib and RIS files** from JabRef, Zotero or a publisher, with the PDFs
+  they point to. BibTeX fields ShodhKosha does not use are kept for export.
+- **Find and merge duplicates**, and list references with missing or odd details.
 - **Local AI** summarises, tags and files each paper into folders (Ollama).
 - **Search** every page of every paper, including scanned ones (Tesseract OCR).
 - **Read and annotate**: highlights, notes, text boxes, pen and arrows, saved
@@ -103,6 +106,19 @@ A reference can be in any number of collections. Right-click a collection >
 **Export to BibTeX** saves exactly its references as a `.bib` file to upload
 to Overleaf.
 
+## Import, duplicates and checks
+
+**Tools > Import .bib or RIS File** (or drop the file on the window) adds its
+references to the library and to a collection named after the file. References
+you already have are not added twice: only their empty fields are filled in.
+Citation keys are kept; if one is already taken, the new key is reported. PDFs
+named in the file are copied, never moved.
+
+**Tools > Find and Merge Duplicates** compares likely duplicates side by side;
+click the value to keep in each row. PDFs that are not kept go to the computer's
+trash. **Tools > Check References** lists missing authors, years or journals,
+malformed DOIs and missing files.
+
 ## Markdown
 
 New PDFs are converted in the background. For papers already in the library use
@@ -160,6 +176,8 @@ terminal, files or web. It is not available in the Windows .exe build.
 | `library_retrieval.py` | Finding the pages that bear on a question |
 | `library_chat.py`, `chat_widget.py`, `chat_history.py` | Chat prompt and citations, Chat tab, private history |
 | `hermes_assistant.py`, `library_mcp_server.py`, `model_gate.py` | Hermes: private setup, read-only tools, tool gate |
+| `bibliography_import.py`, `reference_import.py` | Reading .bib and RIS files, adding them to the library |
+| `library_check.py`, `library_check_dialogs.py` | Duplicates, merging and reference checks |
 | `doi_lookup.py`, `doi_lookup_worker.py` | Crossref lookup |
 | `bibtex_formatter.py` | BibTeX entries and .bib export |
 | `text_index_queue.py` | Background full-text indexing and OCR of scans |

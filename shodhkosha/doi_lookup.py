@@ -94,7 +94,10 @@ def _author_names(work: dict) -> list[str]:
     for author in work.get("author") or []:
         given = _clean_text(author.get("given"))
         family = _clean_text(author.get("family"))
-        name = f"{given} {family}".strip() or _clean_text(author.get("name"))
+        name = f"{given} {family}".strip()
+        if not name:
+            name = _clean_text(author.get("name"))  # an organisation
+            name = f"{{{name}}}" if " " in name else name
         if name:
             names.append(name)
     return names

@@ -19,6 +19,7 @@ _NAME_PARTICLES = frozenset(
 )
 _NAME_SUFFIXES = frozenset(["jr", "jr.", "sr", "sr.", "ii", "iii", "iv"])
 _TITLE_STOP_WORDS = frozenset("a an the on of in for and to with from by at".split())
+_TYPES_WITH_BOOK_TITLE = frozenset(["inproceedings", "conference", "incollection", "inbook"])
 _SPECIAL_CHARACTERS = re.compile(r"([&%$#_])")
 _DASHES = re.compile(r"\s*[-‐-―]+\s*")
 
@@ -34,9 +35,12 @@ def parse_author_name(name: str) -> AuthorName:
     """Split a stored name into given and family parts.
 
     Accepts 'Ada Lovelace', 'Lovelace, Ada', 'Ludwig van Beethoven' and
-    'Martin Luther King Jr.'. A single word is treated as a family name.
+    'Martin Luther King Jr.'. A single word is treated as a family name, and so is
+    a name in braces, such as '{ATLAS Collaboration}', which marks an organisation.
     """
     text = " ".join(name.split())
+    if text.startswith("{") and text.endswith("}"):
+        return AuthorName("", text[1:-1].strip())
     if "," in text:
         family, _, given = text.partition(",")
         return AuthorName(given.strip(), family.strip())
@@ -98,15 +102,35 @@ def _format_author(name: str) -> str:
     return f"{family}, {author.given}"
 
 
+def entry_type_of(paper: Paper) -> str:
+    """The recorded BibTeX type, or @article when a journal is recorded, @book when
+    only a publisher is, otherwise @misc."""
+    if paper.entry_type:
+        return paper.entry_type
+    if paper.journal.strip():
+        return "article"
+    return "book" if paper.publisher.strip() else "misc"
+
+
+def _has_balanced_braces(source: str) -> bool:
+    depth = 0
+    for character in re.sub(r"\\.", "", source):
+        depth += {"{": 1, "}": -1}.get(character, 0)
+        if depth < 0:
+            return False
+    return depth == 0
+
+
 def format_bibtex_entry(paper: Paper, key: Optional[str] = None) -> str:
-    """One BibTeX entry: @article when a journal is recorded, @book when only a
-    publisher is, otherwise @misc."""
+    """One BibTeX entry, with every further field it was imported with."""
+    entry_type = entry_type_of(paper)
     fields: list[tuple[str, str]] = []
     if paper.authors:
         fields.append(("author", " and ".join(_escape(_format_author(n)) for n in paper.authors)))
     fields.append(("title", "{" + _escape(paper.title) + "}"))
     if paper.journal.strip():
-        fields.append(("journal", _escape(paper.journal)))
+        is_part_of_book = entry_type in _TYPES_WITH_BOOK_TITLE
+        fields.append(("booktitle" if is_part_of_book else "journal", _escape(paper.journal)))
     if paper.publication_year:
         fields.append(("year", str(paper.publication_year)))
     if paper.volume.strip():
@@ -120,12 +144,11 @@ def format_bibtex_entry(paper: Paper, key: Optional[str] = None) -> str:
     if paper.doi.strip():
         fields.append(("doi", paper.doi.strip()))
 
-    if paper.journal.strip():
-        entry_type = "article"
-    elif paper.publisher.strip():
-        entry_type = "book"
-    else:
-        entry_type = "misc"
+    used = {name for name, _ in fields}
+    fields += [
+        (name, source) for name, source in paper.extra_fields.items()
+        if name not in used and source.strip() and _has_balanced_braces(source)
+    ]
     width = max(len(name) for name, _ in fields)
     lines = [f"@{entry_type}{{{key or paper.citation_key or bibtex_key(paper)},"]
     lines += [f"  {name.ljust(width)} = {{{value}}}," for name, value in fields]

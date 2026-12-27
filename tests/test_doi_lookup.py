@@ -77,7 +77,7 @@ class DoiLookupTests(unittest.TestCase):
         self.assertEqual(record.title, "Imaging in situ phase changes of H2O & ice")
         self.assertEqual(
             record.authors,
-            ["Ada Lovelace", "Niels H. D. Bohr", "The Analytical Engine Consortium"],
+            ["Ada Lovelace", "Niels H. D. Bohr", "{The Analytical Engine Consortium}"],
         )
         self.assertEqual(record.publication_year, 2023)  # print year is the one cited
         self.assertEqual(record.journal, "ACS Nano")
