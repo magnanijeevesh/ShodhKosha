@@ -18,10 +18,12 @@ An offline academic reference manager for Windows.
   the pages they cite.
 - **Hinglish summary**: a long, section-by-section scientific summary of a paper
   written by the local AI, with links to the pages.
-- **BibTeX** for one reference or a whole filtered list, with citation keys that
-  stay the same once given.
+- **Cite**: copy `\cite{key}` or drag references into your editor, formatted
+  citations in seven styles (APA, IEEE, Nature, ACS, Vancouver, MLA, Chicago), and
+  BibTeX with citation keys that stay the same once given.
 - **Collections**: nestable groups of references (for example one per
-  manuscript), each exportable as a `.bib` file for Overleaf or any LaTeX project.
+  manuscript), each exportable as a `.bib` file for Overleaf or any LaTeX project,
+  or kept up to date in your project folder automatically.
 - **Reading status, priority and stars**, and **smart collections** that fill
   themselves by rules (words, author, tags, year, status, stars and more).
 - **Small-group sharing**: keep the library in a shared OneDrive, Dropbox or
@@ -122,6 +124,19 @@ the same ones.
 Right-click **Smart Collections** in the sidebar to make a collection from rules,
 for example "to read, high priority, since 2022". It always holds whatever matches.
 
+## Citing in a manuscript
+
+- **LaTeX and Markdown editors:** drag references from the list into the editor, or
+  use **Cite > Copy \cite** (Ctrl+Shift+K). Choose `\citep`, `\autocite`, `[@key]`
+  and others under **Cite > Citation Command**.
+- **A .bib file that follows a collection:** right-click the collection > **Keep a
+  .bib File Up to Date** and save it next to your `.tex` file. It is rewritten
+  whenever the collection changes while ShodhKosha is open. A file already there is
+  renamed, not lost. The link belongs to your computer, not to the shared library.
+- **Word and other editors:** select references, then **Cite > Formatted Citations**.
+  Italics and bold are kept when pasting. Titles keep the capitals they were stored
+  with and journal names are not abbreviated, so check them against your journal.
+
 ## Finding papers online
 
 **Find Papers Online** searches Crossref, arXiv and PubMed at once and shows the
@@ -203,6 +218,8 @@ terminal, files or web. It is not available in the Windows .exe build.
 | `bibliography_import.py`, `reference_import.py` | Reading .bib and RIS files, adding them to the library |
 | `library_check.py`, `library_check_dialogs.py` | Duplicates, merging and reference checks |
 | `doi_lookup.py`, `doi_lookup_worker.py` | Crossref lookup and its background queue |
+| `citation_styles.py`, `citation_dialog.py` | Formatted citations and their window |
+| `bib_file_links.py` | .bib files that follow a collection |
 | `smart_collection_dialog.py` | Rules of a smart collection |
 | `online_lookup.py`, `online_search_dialog.py` | arXiv, PubMed and ISBN lookup, search window |
 | `bibtex_formatter.py` | BibTeX entries and .bib export |

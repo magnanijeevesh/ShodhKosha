@@ -161,6 +161,50 @@ class MainWindowTests(unittest.TestCase):
         self.assertTrue(other._paper_table.isColumnHidden(column))
         self.assertFalse(other._paper_table.isColumnHidden(0))
 
+    def test_linked_bib_file_follows_its_collection(self) -> None:
+        from PyQt6.QtWidgets import QFileDialog
+
+        paper = self.database.add_paper(None, None, title="Gold", authors=["Ada Lovelace"])
+        collection = self.database.create_collection("Thesis")
+        self.database.add_papers_to_collection(collection.collection_id, [paper.paper_id])
+        path = self.directory / "refs.bib"
+        path.write_text("my old file", encoding="utf-8")
+        with mock.patch.object(QFileDialog, "getSaveFileName", return_value=(str(path), "")):
+            self.window._link_bib_file(collection.collection_id)
+        self.assertEqual(
+            (self.directory / "refs (before ShodhKosha).bib").read_text(encoding="utf-8"), "my old file"
+        )
+        self.assertIn("@misc{lovelacegold,", path.read_text(encoding="utf-8"))
+        self.assertEqual(self.database.get_paper(paper.paper_id).citation_key, "lovelacegold")
+
+        self.database.update_paper_metadata(paper.paper_id, title="Silver")
+        self.window._refresh_paper_list()
+        self.assertTrue(self.window._bib_timer.isActive())
+        self.window._update_linked_bib_files()
+        self.assertIn("Silver", path.read_text(encoding="utf-8"))
+        unchanged = path.stat().st_mtime_ns
+        self.window._update_linked_bib_files()
+        self.assertEqual(path.stat().st_mtime_ns, unchanged)
+
+        path.write_text("@misc{mine, title={By hand}}", encoding="utf-8")
+        self.window._update_linked_bib_files()  # no longer ours: left alone
+        self.assertIn("By hand", path.read_text(encoding="utf-8"))
+        self.window._unlink_bib_file(collection.collection_id)
+        self.assertEqual(self.window._bib_links.all(), {})
+
+    def test_cite_command_is_copied_and_dragged(self) -> None:
+        first = self.database.add_paper(None, None, title="Gold", authors=["Ada Lovelace"])
+        second = self.database.add_paper(None, None, title="Gold", authors=["Ada Lovelace"])
+        ids = [first.paper_id, second.paper_id]
+        # Looking at what a drag would insert does not fix the keys yet...
+        self.assertEqual(self.window._cite_text(ids), r"\cite{lovelacegold,lovelacegold-b}")
+        self.assertEqual(self.database.list_citation_keys(), [])
+        self.window._fix_cited_keys(ids)  # ...dropping it in an editor does, the same ones
+        self.assertEqual(sorted(self.database.list_citation_keys()), ["lovelacegold", "lovelacegold-b"])
+        self.window._set_cite_command("[@{}]")
+        self.window._copy_cite([first, second])
+        self.assertEqual(QApplication.clipboard().text(), "[@lovelacegold; @lovelacegold-b]")
+
 
 if __name__ == "__main__":
     unittest.main()

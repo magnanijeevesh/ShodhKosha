@@ -6,7 +6,7 @@ import json
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import Callable, Optional, Sequence
 
 from PyQt6.QtCore import (
     QAbstractTableModel,
@@ -21,7 +21,7 @@ from PyQt6.QtCore import (
     QTimer,
     QUrl,
 )
-from PyQt6.QtGui import QAction, QDesktopServices, QKeySequence
+from PyQt6.QtGui import QAction, QActionGroup, QDesktopServices, QDrag, QKeySequence
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -51,11 +51,18 @@ from PyQt6.QtWidgets import (
 
 from shodhkosha.ai_analysis_worker import MODEL_SETTING_KEY, AiAnalysisQueue
 from shodhkosha.app_settings import AppSettings, AppSettingsStore, normalize_display_name
+from shodhkosha.bib_file_links import BibFileLinks, NotOurFileError, write_linked_file
 from shodhkosha.bibliography_import import read_bibliography
 from shodhkosha.bibtex_formatter import export_bibtex, format_bibtex_entry
 from shodhkosha.chat_history import CHAT_HISTORY_FILE_NAME, ChatHistory
 from shodhkosha.chat_widget import ChatWidget
-from shodhkosha.citation_keys import assign_citation_keys
+from shodhkosha.citation_dialog import CitationDialog
+from shodhkosha.citation_keys import (
+    CITE_COMMANDS,
+    assign_citation_keys,
+    format_cite_command,
+    suggest_citation_keys,
+)
 from shodhkosha.deep_summary_widget import DeepSummaryWidget
 from shodhkosha.document_panels import AnnotationsPanel, PageHitsPanel
 from shodhkosha.doi_lookup import title_matches_text
@@ -81,6 +88,7 @@ from shodhkosha.library_storage import (
     collect_pdf_paths,
     sanitize_file_name,
     tidy_file_stem,
+    unique_file_path,
 )
 from shodhkosha.markdown_library import MarkdownLibrary
 from shodhkosha.markdown_queue import MarkdownQueue
@@ -128,6 +136,7 @@ _NOT_DUPLICATES_SETTING_KEY = "not_duplicates"
 _BIBLIOGRAPHY_SUFFIXES = (".bib", ".ris")
 _DETAILS_TAB, _HIGHLIGHTS_TAB, _SEARCH_HITS_TAB, _SUMMARY_TAB, _CHAT_TAB = range(5)
 _SEARCH_DELAY_MILLISECONDS = 150
+_BIB_UPDATE_DELAY_MILLISECONDS = 1500
 _MAXIMUM_AUTHORS_SHOWN = 3
 
 
@@ -271,6 +280,28 @@ class PaperTableModel(QAbstractTableModel):
         return None
 
 
+class PaperTableView(QTableView):
+    """The reference list. Dragging references out of the window into an editor
+    drops \\cite{key} there; dragging them onto a collection adds them to it."""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.cite_text: Callable[[Sequence[int]], str] = lambda _paper_ids: ""
+        self.cited_outside: Callable[[Sequence[int]], None] = lambda _paper_ids: None
+
+    def startDrag(self, _supported_actions) -> None:  # noqa: N802
+        mime_data = self.model().mimeData(self.selectionModel().selectedRows())
+        paper_ids = decode_paper_ids(mime_data.data(PAPER_IDS_MIME_TYPE).data())
+        if not paper_ids:
+            return
+        mime_data.setText(self.cite_text(paper_ids))
+        drag = QDrag(self)
+        drag.setMimeData(mime_data)
+        action = drag.exec(Qt.DropAction.CopyAction)
+        if action != Qt.DropAction.IgnoreAction and drag.target() is None:
+            self.cited_outside(paper_ids)
+
+
 class MainWindow(QMainWindow):
     """``session`` describes the open library (lock, read-only state, backups);
     without one the window edits ``database`` freely, as before sharing existed.
@@ -311,6 +342,15 @@ class MainWindow(QMainWindow):
         self._search_timer.setSingleShot(True)
         self._search_timer.setInterval(_SEARCH_DELAY_MILLISECONDS)
         self._search_timer.timeout.connect(self._refresh_paper_list)
+
+        self._bib_links = BibFileLinks(
+            self._app_settings.bib_links, self._storage.library_directory
+        )
+        self._bib_problems: set[int] = set()  # links already reported as not working
+        self._bib_timer = QTimer(self)
+        self._bib_timer.setSingleShot(True)
+        self._bib_timer.setInterval(_BIB_UPDATE_DELAY_MILLISECONDS)
+        self._bib_timer.timeout.connect(self._update_linked_bib_files)
 
         self._build_actions()
         self._build_toolbar()
@@ -489,6 +529,19 @@ class MainWindow(QMainWindow):
         )
         self._copy_bibtex_action.triggered.connect(lambda _checked=False: self._copy_bibtex())
 
+        self._copy_cite_action = QAction("Copy \\cite", self)
+        self._copy_cite_action.setShortcut(QKeySequence("Ctrl+Shift+K"))
+        self._copy_cite_action.setToolTip(
+            "Copy the citation command for the selected references (Ctrl+Shift+K).\n"
+            "You can also drag references straight into your editor."
+        )
+        self._copy_cite_action.triggered.connect(lambda _checked=False: self._copy_cite())
+        self._formatted_citation_action = QAction("Formatted Citations\u2026", self)
+        self._formatted_citation_action.setToolTip("APA, IEEE, Nature, ACS and other styles")
+        self._formatted_citation_action.triggered.connect(
+            lambda _checked=False: self._show_formatted_citations()
+        )
+
         self._mirror_action = QAction("Mirror Folders on Disk", self)
         self._mirror_action.setCheckable(True)
         self._mirror_action.setChecked(self._is_mirroring_enabled())
@@ -531,7 +584,24 @@ class MainWindow(QMainWindow):
         toolbar.addAction(self._new_folder_action)
         toolbar.addAction(self._new_collection_action)
 
-        toolbar.addAction(self._copy_bibtex_action)
+        cite_button = QToolButton(toolbar)
+        cite_button.setText("Cite")
+        cite_button.setToolTip("Copy the selected references for a manuscript")
+        cite_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        cite_menu = QMenu(cite_button)
+        cite_menu.setToolTipsVisible(True)
+        cite_menu.addAction(self._copy_cite_action)
+        cite_menu.addMenu(self._build_cite_command_menu(cite_menu))
+        cite_menu.addAction(self._copy_bibtex_action)
+        cite_menu.addSeparator()
+        cite_menu.addAction(self._formatted_citation_action)
+        cite_menu.addSeparator()
+        cite_menu.addAction(self._export_bibtex_action)
+        cite_button.setMenu(cite_menu)
+        toolbar.addWidget(cite_button)
+        # Shortcuts of actions that are only in a menu need the window itself.
+        self.addAction(self._copy_cite_action)
+        self.addAction(self._copy_bibtex_action)
 
         share_button = QToolButton(toolbar)
         share_button.setText("Share PDF")
@@ -559,8 +629,6 @@ class MainWindow(QMainWindow):
         tools_menu.addAction(self._stop_converting_action)
         tools_menu.addAction(self._automatic_markdown_action)
         tools_menu.addSeparator()
-        tools_menu.addAction(self._export_bibtex_action)
-        tools_menu.addSeparator()
         tools_menu.addAction(self._automatic_lookup_action)
         tools_menu.addAction(self._tidy_names_action)
         tools_menu.addAction(self._mirror_action)
@@ -572,6 +640,20 @@ class MainWindow(QMainWindow):
         toolbar.addWidget(spacer)
         toolbar.addAction(self._dark_mode_action)
         self.addToolBar(toolbar)
+
+    def _build_cite_command_menu(self, parent: QMenu) -> QMenu:
+        menu = QMenu("Citation Command", parent)
+        group = QActionGroup(menu)
+        current = self._app_settings.cite_command or CITE_COMMANDS[0]
+        for command in CITE_COMMANDS:
+            action = menu.addAction(command.format("key"))
+            action.setCheckable(True)
+            action.setChecked(command == current)
+            group.addAction(action)
+            action.triggered.connect(
+                lambda _checked=False, command=command: self._set_cite_command(command)
+            )
+        return menu
 
     def _build_central_panes(self) -> None:
         self._main_splitter = QSplitter(Qt.Orientation.Horizontal, self)
@@ -620,7 +702,9 @@ class MainWindow(QMainWindow):
         self._paper_proxy.setSourceModel(self._paper_model)
         self._paper_proxy.setSortRole(_SORT_ROLE)
 
-        self._paper_table = QTableView(self)
+        self._paper_table = PaperTableView(self)
+        self._paper_table.cite_text = self._cite_text
+        self._paper_table.cited_outside = self._fix_cited_keys
         self._paper_table.setModel(self._paper_proxy)
         self._paper_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self._paper_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
@@ -639,10 +723,10 @@ class MainWindow(QMainWindow):
         header.setSectionResizeMode(PaperTableModel.TITLE_COLUMN, QHeaderView.ResizeMode.Stretch)
         self._paper_table.setColumnWidth(PaperTableModel.AUTHORS_COLUMN, 115)
         self._paper_table.setColumnWidth(PaperTableModel.YEAR_COLUMN, 52)
-        self._paper_table.setColumnWidth(PaperTableModel.FOLDER_COLUMN, 78)
-        self._paper_table.setColumnWidth(PaperTableModel.TAGS_COLUMN, 78)
-        self._paper_table.setColumnWidth(PaperTableModel.READ_COLUMN, 46)
-        self._paper_table.setColumnWidth(PaperTableModel.STARS_COLUMN, 70)
+        self._paper_table.setColumnWidth(PaperTableModel.FOLDER_COLUMN, 68)
+        self._paper_table.setColumnWidth(PaperTableModel.TAGS_COLUMN, 68)
+        self._paper_table.setColumnWidth(PaperTableModel.READ_COLUMN, 58)
+        self._paper_table.setColumnWidth(PaperTableModel.STARS_COLUMN, 88)
         header.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         header.customContextMenuRequested.connect(self._show_column_menu)
         self._paper_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -807,6 +891,8 @@ class MainWindow(QMainWindow):
         settings.setValue("window/document_splitter", self._document_splitter.saveState())
         self._heartbeat_timer.stop()
         self._search_timer.stop()
+        self._bib_timer.stop()
+        self._update_linked_bib_files()
         self._ai_queue.finish_background_work()
         self._text_index_queue.finish_background_work()
         self._markdown_queue.finish_background_work()
@@ -1023,6 +1109,23 @@ class MainWindow(QMainWindow):
         export_action.setToolTip("Save this collection's references as a .bib file")
         export_action.triggered.connect(
             lambda _checked=False: self._export_collection_bibtex(collection_id)
+        )
+        linked_path = self._bib_links.all().get(collection_id)
+        if linked_path is None:
+            link_action = menu.addAction("Keep a .bib File Up to Date\u2026")
+            link_action.triggered.connect(
+                lambda _checked=False: self._link_bib_file(collection_id)
+            )
+        else:
+            link_action = menu.addAction(f"Stop Updating {linked_path.name}")
+            link_action.triggered.connect(
+                lambda _checked=False: self._unlink_bib_file(collection_id)
+            )
+        link_action.setEnabled(self._settings_store is not None)
+        menu.addAction("Formatted Citations\u2026").triggered.connect(
+            lambda _checked=False: self._show_formatted_citations(
+                self._database.list_collection_papers(collection_id)
+            )
         )
         menu.addSeparator()
         for text, handler in (
@@ -1573,6 +1676,8 @@ class MainWindow(QMainWindow):
                 self._paper_table.selectRow(proxy_index.row())
                 self._paper_table.scrollTo(proxy_index)
         self._is_refreshing_list = False
+        if self._bib_links.all():
+            self._bib_timer.start()  # something may have changed
         self._show_paper(self._selected_paper(), reload_inspector)
         self._update_page_hits()
         self._chat_panel.set_paper(self._displayed_paper())
@@ -1734,9 +1839,6 @@ class MainWindow(QMainWindow):
         open_action = menu.addAction("Open in Default PDF Program")
         show_action = menu.addAction("Show File Location")
         menu.addSeparator()
-        menu.addAction("Copy BibTeX").triggered.connect(
-            lambda _checked=False: self._copy_bibtex(paper)
-        )
         # Collection entries act on every selected reference when the
         # right-clicked one is part of the selection.
         selected_papers = self._selected_papers()
@@ -1744,6 +1846,16 @@ class MainWindow(QMainWindow):
             selected_papers = [paper]
         selected_ids = [selected.paper_id for selected in selected_papers]
         count_text = f" ({len(selected_ids)} References)" if len(selected_ids) > 1 else ""
+        menu.addAction(f"Copy \\cite{count_text}").triggered.connect(
+            lambda _checked=False: self._copy_cite(selected_papers)
+        )
+        menu.addAction("Copy BibTeX").triggered.connect(
+            lambda _checked=False: self._copy_bibtex(paper)
+        )
+        menu.addAction(f"Formatted Citations\u2026{count_text}").triggered.connect(
+            lambda _checked=False: self._show_formatted_citations(selected_papers)
+        )
+        menu.addSeparator()
         collection_menu = menu.addMenu(f"Add to Collection{count_text}")
         collection_menu.setEnabled(not self._is_read_only)
         self._fill_add_to_collection_menu(collection_menu, selected_ids)
@@ -2616,6 +2728,107 @@ class MainWindow(QMainWindow):
             f"{Path(file_path).name}.{reminder}",
             10000,
         )
+
+    # ------------------------------------------------- citing in a manuscript
+
+    def _save_app_settings(self) -> None:
+        if self._settings_store is not None:
+            self._settings_store.save(self._app_settings)
+
+    def _set_cite_command(self, command: str) -> None:
+        self._app_settings.cite_command = command
+        self._save_app_settings()
+
+    def _cite_text(self, paper_ids: Sequence[int]) -> str:
+        papers = [self._database.get_paper(paper_id) for paper_id in paper_ids]
+        return format_cite_command(
+            self._app_settings.cite_command, suggest_citation_keys(self._database, papers)
+        )
+
+    def _fix_cited_keys(self, paper_ids: Sequence[int]) -> None:
+        """The keys are in a manuscript now, so they must not change any more."""
+        papers = [self._database.get_paper(paper_id) for paper_id in paper_ids]
+        without_key = [paper.paper_id for paper in papers if not paper.citation_key]
+        if without_key and not self._is_read_only:
+            assign_citation_keys(self._database, papers)
+            self._markdown_library.refresh_details(without_key)
+            self._refresh_after_key_assignment()
+
+    def _copy_cite(self, papers: Optional[Sequence[Paper]] = None) -> None:
+        papers = papers or self._selected_papers()
+        if not papers:
+            self._show_status("Select a reference first.")
+            return
+        paper_ids = [paper.paper_id for paper in papers]
+        text = self._cite_text(paper_ids)
+        self._fix_cited_keys(paper_ids)
+        QApplication.clipboard().setText(text)
+        self._show_status(f"Copied {text}")
+
+    def _show_formatted_citations(self, papers: Optional[Sequence[Paper]] = None) -> None:
+        papers = papers if papers is not None else self._selected_papers()
+        if not papers:
+            self._show_status("Select one or more references first.")
+            return
+        dialog = CitationDialog(papers, self._app_settings.citation_style, self)
+
+        def remember(style_name: str) -> None:
+            self._app_settings.citation_style = style_name
+            self._save_app_settings()
+
+        dialog.style_chosen.connect(remember)
+        dialog.exec()
+        dialog.deleteLater()
+
+    def _link_bib_file(self, collection_id: int) -> None:
+        collection = self._database.get_collection(collection_id)
+        file_path, _selected_filter = QFileDialog.getSaveFileName(
+            self,
+            "Keep a .bib File Up to Date",
+            sanitize_file_name(collection.name, "references") + ".bib",
+            "BibTeX files (*.bib)",
+        )
+        if not file_path:
+            return
+        path = Path(file_path)
+        if path.exists() and path.stat().st_size:
+            # The save window has asked about replacing it; keep the old one all the same.
+            path.rename(unique_file_path(path.parent, f"{path.stem} (before ShodhKosha)", ".bib"))
+        self._bib_links.set(collection_id, path)
+        self._store_bib_links()
+        self._update_linked_bib_files()
+        if path.exists():
+            self._show_status(f"{path.name} will follow \u201c{collection.name}\u201d.", 10000)
+
+    def _unlink_bib_file(self, collection_id: int) -> None:
+        self._bib_links.remove(collection_id)
+        self._store_bib_links()
+        self._show_status("The .bib file stays, but is no longer updated.")
+
+    def _store_bib_links(self) -> None:
+        self._app_settings.bib_links = self._bib_links.to_text()
+        self._save_app_settings()
+
+    def _update_linked_bib_files(self) -> None:
+        """Write every linked .bib file whose collection has changed."""
+        names = {c.collection_id: c.name for c in self._database.list_collections()}
+        for collection_id, path in self._bib_links.all().items():
+            if collection_id not in names:
+                continue  # deleted, or in a backup that is older than the collection
+            papers = self._database.list_collection_papers(collection_id)
+            without_key = [paper.paper_id for paper in papers if not paper.citation_key]
+            papers = assign_citation_keys(self._database, papers)
+            if without_key and not self._is_read_only:
+                self._markdown_library.refresh_details(without_key)
+                self._inspector.refresh_citation_key()
+            try:
+                write_linked_file(path, papers, names[collection_id])
+            except (OSError, NotOurFileError) as error:
+                if collection_id not in self._bib_problems:
+                    self._show_status(f"{path.name} was not updated: {error}", 15000)
+                self._bib_problems.add(collection_id)
+            else:
+                self._bib_problems.discard(collection_id)
 
     def _refresh_after_key_assignment(self) -> None:
         """Show newly fixed citation keys, without touching details being typed."""

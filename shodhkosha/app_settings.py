@@ -66,6 +66,9 @@ class AppSettings:
     library_directory: str = ""
     display_name: str = ""
     theme: str = ""
+    citation_style: str = ""  # last style used for formatted citations
+    cite_command: str = ""  # how a key is written for an editor; empty: \\cite{...}
+    bib_links: str = ""  # .bib files kept up to date on this computer, as JSON
     chat_model: str = ""  # model or assistant used in the Chat tab; empty: automatic
 
     @property
