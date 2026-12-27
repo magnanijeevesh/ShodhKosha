@@ -72,6 +72,8 @@ from shodhkosha.library_storage import (
     sanitize_file_name,
     tidy_file_stem,
 )
+from shodhkosha.markdown_library import MarkdownLibrary
+from shodhkosha.markdown_queue import MarkdownQueue
 from shodhkosha.metadata_inspector_widget import MetadataInspectorWidget
 from shodhkosha.local_models import AUTOMATIC_MODEL, list_local_chat_models
 from shodhkosha.paper_analysis import create_local_client
@@ -96,6 +98,7 @@ _FILTER_ROLE = Qt.ItemDataRole.UserRole
 _SORT_ROLE = Qt.ItemDataRole.UserRole
 _MIRROR_SETTING_KEY = "mirror_folders_on_disk"
 _AUTOMATIC_LOOKUP_SETTING_KEY = "automatic_doi_lookup"
+_AUTOMATIC_MARKDOWN_SETTING_KEY = "automatic_markdown"
 _DETAILS_TAB, _HIGHLIGHTS_TAB, _SEARCH_HITS_TAB, _STUDY_CARDS_TAB = range(4)
 _SEARCH_DELAY_MILLISECONDS = 150
 _MAXIMUM_AUTHORS_SHOWN = 3
@@ -247,6 +250,7 @@ class MainWindow(QMainWindow):
         self._settings_store = settings_store
         self._app_settings = app_settings or AppSettings()
         self.reopen_request: Optional[ReopenRequest] = None
+        self._markdown_library = MarkdownLibrary(storage.library_directory, database)
         self._active_filter: tuple[str, Optional[int]] = (_FILTER_ALL, None)
         self._displayed_paper_id: Optional[int] = None
         self._is_refreshing_list = False
@@ -279,6 +283,10 @@ class MainWindow(QMainWindow):
         self._text_index_queue.indicator_changed.connect(self._index_indicator_label.setText)
         self._text_index_queue.message_reported.connect(self._show_status)
         self._text_index_queue.paper_indexed.connect(self._on_paper_indexed)
+
+        self._markdown_queue = MarkdownQueue(self._database, self._markdown_library, self)
+        self._markdown_queue.indicator_changed.connect(self._on_markdown_indicator_changed)
+        self._markdown_queue.message_reported.connect(self._show_status)
 
         self._doi_queue = DoiLookupQueue(self)
         self._doi_queue.lookup_succeeded.connect(self._on_automatic_lookup_succeeded)
@@ -383,6 +391,20 @@ class MainWindow(QMainWindow):
         self._choose_model_action = QAction("Choose AI Model…", self)
         self._choose_model_action.triggered.connect(lambda _checked=False: self._choose_ai_model())
 
+        self._convert_all_action = QAction("Convert All PDFs to Markdown", self)
+        self._convert_all_action.triggered.connect(
+            lambda _checked=False: self._convert_all_to_markdown()
+        )
+        self._stop_converting_action = QAction("Stop Converting", self)
+        self._stop_converting_action.setEnabled(False)
+        self._stop_converting_action.triggered.connect(
+            lambda _checked=False: self._stop_converting()
+        )
+        self._automatic_markdown_action = QAction("Convert New PDFs to Markdown", self)
+        self._automatic_markdown_action.setCheckable(True)
+        self._automatic_markdown_action.setChecked(self._is_automatic_markdown_enabled())
+        self._automatic_markdown_action.toggled.connect(self._set_automatic_markdown_enabled)
+
         self._export_bibtex_action = QAction("Export Listed References to BibTeX…", self)
         self._export_bibtex_action.triggered.connect(lambda _checked=False: self._export_bibtex())
 
@@ -454,6 +476,10 @@ class MainWindow(QMainWindow):
         tools_menu.addAction(self._analyze_selected_action)
         tools_menu.addAction(self._analyze_missing_action)
         tools_menu.addAction(self._choose_model_action)
+        tools_menu.addSeparator()
+        tools_menu.addAction(self._convert_all_action)
+        tools_menu.addAction(self._stop_converting_action)
+        tools_menu.addAction(self._automatic_markdown_action)
         tools_menu.addSeparator()
         tools_menu.addAction(self._export_bibtex_action)
         tools_menu.addSeparator()
@@ -608,11 +634,13 @@ class MainWindow(QMainWindow):
     def _build_status_bar(self) -> None:
         self._index_indicator_label = QLabel(self)
         self._ai_indicator_label = QLabel(self)
+        self._markdown_indicator_label = QLabel(self)
         self._reference_count_label = QLabel(self)
         self._editing_label = QLabel(self)
         self._editing_label.setObjectName("mutedLabel")
         self.statusBar().addPermanentWidget(self._editing_label)
         self.statusBar().addPermanentWidget(self._index_indicator_label)
+        self.statusBar().addPermanentWidget(self._markdown_indicator_label)
         self.statusBar().addPermanentWidget(self._ai_indicator_label)
         self.statusBar().addPermanentWidget(self._reference_count_label)
         self.statusBar().setSizeGripEnabled(False)
@@ -641,6 +669,7 @@ class MainWindow(QMainWindow):
         self._heartbeat_timer.stop()
         self._ai_queue.finish_background_work()
         self._text_index_queue.finish_background_work()
+        self._markdown_queue.finish_background_work()
         self._doi_queue.finish_background_work()
         self._study_cards_panel.finish_background_work()
         self._inspector.finish_background_work()
@@ -1012,6 +1041,8 @@ class MainWindow(QMainWindow):
             self._new_collection_action,
             self._tidy_names_action,
             self._automatic_lookup_action,
+            self._convert_all_action,
+            self._automatic_markdown_action,
             self._mirror_action,
             self._analyze_selected_action,
             self._analyze_missing_action,
@@ -1223,8 +1254,16 @@ class MainWindow(QMainWindow):
         except DuplicateNameError as error:
             QMessageBox.information(self, APPLICATION_NAME, str(error))
             return
+        self._refresh_markdown_tags(kind)
         self._synchronize_file_locations()
         self._refresh_everything()
+
+    def _refresh_markdown_tags(self, kind: str) -> None:
+        """Tags are listed in the Markdown files, so a changed tag is updated there."""
+        if kind == _FILTER_TAG:
+            self._markdown_library.refresh_details(
+                paper.paper_id for paper in self._database.search_papers()
+            )
 
     def _delete_sidebar_entry(self, kind: str, item_id: int, name: str) -> None:
         if self._refuse_if_read_only():
@@ -1249,6 +1288,7 @@ class MainWindow(QMainWindow):
             self._database.delete_folder(item_id)
         else:
             self._database.delete_tag(item_id)
+        self._refresh_markdown_tags(kind)
         self._synchronize_file_locations()
         self._refresh_everything()
 
@@ -1457,6 +1497,7 @@ class MainWindow(QMainWindow):
 
     def _on_paper_details_saved(self, paper_id: int) -> None:
         self._synchronize_file_locations()
+        self._markdown_library.refresh_details([paper_id])
         self._refresh_everything(select_paper_id=paper_id)
         self._show_status("Details saved.")
 
@@ -1497,6 +1538,21 @@ class MainWindow(QMainWindow):
         analyze_action.setEnabled(not self._is_read_only)
         analyze_action.triggered.connect(
             lambda _checked=False: self._queue_for_analysis([paper.paper_id])
+        )
+        menu.addSeparator()
+        open_markdown_action = menu.addAction("Open Markdown")
+        open_markdown_action.setEnabled(
+            self._markdown_library.path_for(paper.paper_id) is not None
+        )
+        open_markdown_action.triggered.connect(
+            lambda _checked=False: self._open_markdown(paper.paper_id)
+        )
+        convert_action = menu.addAction(f"Convert to Markdown{count_text}")
+        convert_action.setEnabled(
+            not self._is_read_only and any(selected.has_pdf for selected in selected_papers)
+        )
+        convert_action.triggered.connect(
+            lambda _checked=False: self._convert_to_markdown(selected_papers)
         )
         menu.addSeparator()
         remove_action = menu.addAction("Remove from Library…")
@@ -1540,10 +1596,20 @@ class MainWindow(QMainWindow):
         if self._displayed_paper_id == paper.paper_id:
             self._viewer.close_document()
             self._displayed_paper_id = None
+        # Looked up first: the record of the Markdown file goes with the paper.
+        markdown_path = self._markdown_library.path_for(paper.paper_id)
+        keep_markdown = self._markdown_library.is_edited(paper.paper_id)
         try:
             self._storage.remove_paper(paper, self._database)
         except LibraryStorageError as error:
             QMessageBox.warning(self, APPLICATION_NAME, str(error))
+        else:
+            if markdown_path is not None and not keep_markdown:
+                markdown_path.unlink(missing_ok=True)
+            elif markdown_path is not None:
+                self._show_status(
+                    f"Reference removed. You had edited {markdown_path.name}, so it was kept."
+                )
         self._paper_table.clearSelection()
         self._refresh_everything()
 
@@ -1749,6 +1815,7 @@ class MainWindow(QMainWindow):
         changes["metadata_verified"] = True
         updated_paper = self._database.update_paper_metadata(paper_id, **changes)
         assign_citation_keys(self._database, [updated_paper])
+        self._markdown_library.refresh_details([paper_id])
         self._tidy_file_names(quiet=True)
         selected_paper = self._selected_paper()
         is_selected = selected_paper is not None and selected_paper.paper_id == paper_id
@@ -1774,6 +1841,92 @@ class MainWindow(QMainWindow):
             self._show_status(
                 "Nothing to rename. A file is renamed once its paper has an author, year and title."
             )
+
+    # ----------------------------------------------------------------- Markdown
+
+    def _is_automatic_markdown_enabled(self) -> bool:
+        return self._database.get_setting(_AUTOMATIC_MARKDOWN_SETTING_KEY, "1") == "1"
+
+    def _set_automatic_markdown_enabled(self, enabled: bool) -> None:
+        self._database.set_setting(_AUTOMATIC_MARKDOWN_SETTING_KEY, "1" if enabled else "0")
+        self._show_status(
+            "New PDFs will be converted to Markdown."
+            if enabled
+            else "New PDFs will not be converted to Markdown."
+        )
+
+    def _on_markdown_indicator_changed(self, text: str) -> None:
+        self._markdown_indicator_label.setText(text)
+        self._stop_converting_action.setEnabled(bool(text))
+
+    def _convert_all_to_markdown(self) -> None:
+        """Convert every PDF that has no Markdown file yet."""
+        if self._refuse_if_read_only():
+            return
+        papers = self._database.search_papers()
+        waiting = [p.paper_id for p in papers if self._markdown_library.needs_conversion(p)]
+        scans = sum(
+            1 for p in papers
+            if p.paper_id not in waiting
+            and (record := self._database.get_markdown_file(p.paper_id)) is not None
+            and record.status == "needs_ocr"
+        )
+        scan_text = (
+            f" {scans} scanned PDF{'' if scans == 1 else 's'} need Tesseract OCR first."
+            if scans else ""
+        )
+        if not waiting:
+            self._show_status(f"There is nothing new to convert.{scan_text}")
+            return
+        count = len(waiting)
+        self._show_status(
+            f"Converting {count} PDF{'' if count == 1 else 's'} to Markdown.{scan_text}"
+        )
+        self._markdown_queue.enqueue(waiting)
+
+    def _convert_to_markdown(self, papers: Sequence[Paper]) -> None:
+        """Convert these papers, again if need be; asks before replacing edited files."""
+        if self._refuse_if_read_only():
+            return
+        papers = [paper for paper in papers if paper.has_pdf]
+        edited = [paper for paper in papers if self._markdown_library.is_edited(paper.paper_id)]
+        if edited:
+            count = len(edited)
+            answer = QMessageBox.question(
+                self,
+                APPLICATION_NAME,
+                f"You have edited {count} of these Markdown files. Converting again replaces "
+                "your changes.\n\nReplace them?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                edited_ids = {paper.paper_id for paper in edited}
+                papers = [paper for paper in papers if paper.paper_id not in edited_ids]
+        self._markdown_queue.enqueue([paper.paper_id for paper in papers])
+
+    def _stop_converting(self) -> None:
+        self._markdown_queue.stop()
+        self._show_status("Stopped. Papers already converted are kept.")
+
+    def _open_markdown(self, paper_id: int) -> None:
+        path = self._markdown_library.path_for(paper_id)
+        if path is not None:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+
+    def _convert_after_indexing(self, paper: Paper) -> None:
+        """Convert a new paper, or one whose pages have changed, once its text is stored."""
+        if self._is_read_only or not self._is_automatic_markdown_enabled():
+            return
+        record = self._database.get_markdown_file(paper.paper_id)
+        pages_changed = (
+            record is not None
+            and record.status == "ready"
+            and record.page_count != len(self._database.get_page_texts(paper.paper_id))
+            and not self._markdown_library.is_edited(paper.paper_id)
+        )
+        if pages_changed or self._markdown_library.needs_conversion(paper):
+            self._markdown_queue.enqueue([paper.paper_id])
 
     # ------------------------------------------------------------ document panels
 
@@ -1837,14 +1990,14 @@ class MainWindow(QMainWindow):
     def _on_paper_indexed(self, paper_id: int, ocr_page_count: int) -> None:
         if paper_id == self._displayed_paper_id:
             self._update_page_hits()
-        if ocr_page_count:
+        try:
+            paper = self._database.get_paper(paper_id)
+        except RecordNotFoundError:
+            return
+        self._convert_after_indexing(paper)
+        if ocr_page_count and not paper.summary:
             # A scan has just become readable: let the AI catalogue it now.
-            try:
-                paper = self._database.get_paper(paper_id)
-            except RecordNotFoundError:
-                return
-            if not paper.summary:
-                self._ai_queue.enqueue([paper_id])
+            self._ai_queue.enqueue([paper_id])
 
     # ------------------------------------------------------------------ sharing
 
@@ -1942,7 +2095,10 @@ class MainWindow(QMainWindow):
         if paper is None:
             self._show_status("Select a reference first.")
             return
+        had_key = bool(paper.citation_key)
         [paper] = assign_citation_keys(self._database, [paper])
+        if not had_key:
+            self._markdown_library.refresh_details([paper.paper_id])
         QApplication.clipboard().setText(format_bibtex_entry(paper))
         self._refresh_after_key_assignment()
         reminder = "" if paper.metadata_verified else " Its details are not marked as verified."
@@ -1962,7 +2118,9 @@ class MainWindow(QMainWindow):
         )
         if not file_path:
             return
+        without_key = [paper.paper_id for paper in papers if not paper.citation_key]
         papers = assign_citation_keys(self._database, papers)
+        self._markdown_library.refresh_details(without_key)
         self._refresh_after_key_assignment()
         try:
             Path(file_path).write_text(export_bibtex(papers), encoding="utf-8")
@@ -2037,6 +2195,7 @@ class MainWindow(QMainWindow):
             self._show_status(f"AI model: {label}.")
 
     def _on_paper_analyzed(self, paper_id: int) -> None:
+        self._markdown_library.refresh_details([paper_id])
         self._synchronize_file_locations()
         selected_paper = self._selected_paper()
         is_selected = selected_paper is not None and selected_paper.paper_id == paper_id

@@ -20,6 +20,7 @@ from shodhkosha.library_lock import LockInfo
 from shodhkosha.library_session import LibrarySession, open_library_session
 from shodhkosha.library_storage import default_library_directory
 from shodhkosha.main_window import APPLICATION_NAME, MainWindow
+from shodhkosha.markdown_converter import CONVERT_COMMAND, run_conversion_command
 from shodhkosha.theme import LIGHT_THEME, apply_theme, normalize_theme_name
 
 
@@ -158,6 +159,9 @@ def _open_session(library_directory: Path, display_name: str) -> Optional[Librar
 
 
 def main() -> int:
+    if sys.argv[1:2] == [CONVERT_COMMAND] and len(sys.argv) == 4:
+        return run_conversion_command(sys.argv[2], sys.argv[3])  # a helper process, no window
+
     application = QApplication(sys.argv)
     application.setApplicationName(APPLICATION_NAME)
     application.setOrganizationName(APPLICATION_NAME)

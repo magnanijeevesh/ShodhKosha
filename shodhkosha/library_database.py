@@ -1217,6 +1217,39 @@ class LibraryDatabase:
         ).fetchall()
         return [row["paper_id"] for row in rows]
 
+    # ------------------------------------------------------------- Markdown copies
+
+    def get_markdown_file(self, paper_id: int) -> Optional[MarkdownFile]:
+        row = self._connection.execute(
+            "SELECT * FROM markdown_files WHERE paper_id = ?", (paper_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        return MarkdownFile(
+            paper_id=row["paper_id"],
+            file_path=self._resolved_file_path(row["file_path"]) if row["file_path"] else "",
+            status=row["status"],
+            content_hash=row["content_hash"],
+            page_count=row["page_count"],
+            message=row["message"],
+        )
+
+    def set_markdown_file(self, record: MarkdownFile) -> None:
+        with self.transaction():
+            self._connection.execute(
+                "INSERT OR REPLACE INTO markdown_files "
+                "(paper_id, file_path, status, content_hash, page_count, message) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    record.paper_id,
+                    self._stored_file_path(record.file_path) if record.file_path else "",
+                    record.status,
+                    record.content_hash,
+                    record.page_count,
+                    record.message,
+                ),
+            )
+
     # ---------------------------------------------------------------- study cards
 
     def add_study_cards(
