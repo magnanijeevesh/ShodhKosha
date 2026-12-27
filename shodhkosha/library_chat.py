@@ -171,6 +171,12 @@ def simplify_math(answer: str) -> str:
 
     def replace(match: re.Match) -> str:
         text = re.sub(r"\\(?:text|mathrm|mathbf|left|right)\b", "", match.group(1))
+        # Some models put the hat behind: m_t^\hat.
+        text = re.sub(
+            r"(\w)(_(?:\{[^{}]*\}|\w))?\^\{?\\(hat|bar|tilde)\}?(?![A-Za-z{])",
+            lambda m: m.group(1) + _MARKS[m.group(3)] + (m.group(2) or ""),
+            text,
+        )
         text = re.sub(
             r"\\(hat|bar|tilde|vec|dot)\s*(?:\{\s*(\w)\s*\}|(\w))",
             lambda m: (m.group(2) or m.group(3)) + _MARKS[m.group(1)],

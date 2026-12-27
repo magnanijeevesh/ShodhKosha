@@ -86,6 +86,7 @@ class DeepSummaryTests(unittest.TestCase):
         text = tidy_summary("A [p. 2], b (pages 1, 9) c [p. 3\u20134] d [p. 12].", 5)
         self.assertEqual(text, "A [p. 2], b [p. 1] c [p. 3\u20134] d .")
         self.assertEqual(tidy_summary(r"$\hat{m}_t \leftarrow m_{t-1}$", 5), "m\u0302\u209c \u2190 m\u209c\u208b\u2081")
+        self.assertEqual(tidy_summary(r"$v_{t}^\hat + x^{\bar}$", 5), "v\u0302\u209c + x\u0304")
         self.assertEqual(link_pages("[p. 1, 2]", 7), "(p. [1](cite:7/0), [2](cite:7/1))")
 
     def test_unknown_numbers_are_listed(self) -> None:

@@ -255,6 +255,11 @@ class LibraryDatabaseTests(unittest.TestCase):
         self.assertEqual(found(year_to=1995, has_pdf=False), [other.paper_id])
         self.assertEqual(len(found(added_within_days=1)), 2)
         self.assertEqual(found(reading_status=""), [other.paper_id])
+        self.database.update_paper_metadata(other.paper_id, authors=["Marie Curie"])
+        self.assertEqual(found(author="curie mar"), [other.paper_id])
+        self.assertEqual(found(author="Other"), [])  # a title, not an author
+        self.database.set_priority([other.paper_id], 1)
+        self.assertEqual(found(priority=1), [other.paper_id])
 
         criteria = PaperFilter(tag_names=("gold",), minimum_rating=3)
         saved = self.database.save_smart_collection("Best gold", criteria)
@@ -264,6 +269,9 @@ class LibraryDatabaseTests(unittest.TestCase):
         )
         with self.assertRaises(DuplicateNameError):
             self.database.save_smart_collection("best GOLD", criteria)
+        gold = next(tag for tag in self.database.list_tags() if tag.name == "gold")
+        self.database.rename_tag(gold.tag_id, "au")
+        self.assertEqual(self.database.list_smart_collections()[0].criteria.tag_names, ("au",))
         self.database.save_smart_collection("Best", PaperFilter(), saved.smart_id)
         self.assertEqual(self.database.list_smart_collections()[0].name, "Best")
         self.database.delete_smart_collection(saved.smart_id)

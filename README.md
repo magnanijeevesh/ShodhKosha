@@ -22,6 +22,8 @@ An offline academic reference manager for Windows.
   stay the same once given.
 - **Collections**: nestable groups of references (for example one per
   manuscript), each exportable as a `.bib` file for Overleaf or any LaTeX project.
+- **Reading status, priority and stars**, and **smart collections** that fill
+  themselves by rules (words, author, tags, year, status, stars and more).
 - **Small-group sharing**: keep the library in a shared OneDrive, Dropbox or
   network folder. One person edits at a time; everyone else gets a read-only
   view that says who is editing. Automatic backups every session.
@@ -110,6 +112,16 @@ A reference can be in any number of collections. Right-click a collection >
 **Export to BibTeX** saves exactly its references as a `.bib` file to upload
 to Overleaf.
 
+## Reading status, stars and smart collections
+
+Right-click references to set their reading status, priority or stars; the Read
+and Stars columns show them. Right-click the column titles to choose which columns
+to see. These marks are part of the library, so in a shared library everyone sees
+the same ones.
+
+Right-click **Smart Collections** in the sidebar to make a collection from rules,
+for example "to read, high priority, since 2022". It always holds whatever matches.
+
 ## Finding papers online
 
 **Find Papers Online** searches Crossref, arXiv and PubMed at once and shows the
@@ -191,6 +203,7 @@ terminal, files or web. It is not available in the Windows .exe build.
 | `bibliography_import.py`, `reference_import.py` | Reading .bib and RIS files, adding them to the library |
 | `library_check.py`, `library_check_dialogs.py` | Duplicates, merging and reference checks |
 | `doi_lookup.py`, `doi_lookup_worker.py` | Crossref lookup and its background queue |
+| `smart_collection_dialog.py` | Rules of a smart collection |
 | `online_lookup.py`, `online_search_dialog.py` | arXiv, PubMed and ISBN lookup, search window |
 | `bibtex_formatter.py` | BibTeX entries and .bib export |
 | `text_index_queue.py` | Background full-text indexing and OCR of scans |

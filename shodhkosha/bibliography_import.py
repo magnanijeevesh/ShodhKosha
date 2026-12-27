@@ -63,6 +63,7 @@ class ImportedReference:
     file_names: list[str] = field(default_factory=list)
     rating: int = 0
     reading_status: str = ""
+    priority: int = 0
 
 
 @dataclass
@@ -276,6 +277,8 @@ def _reference_from_bibtex(kind: str, key: str, fields: dict[str, str]) -> Impor
     reference.rating = min(int(ranking.group(0)), 5) if ranking else 0
     if source.get("readstatus", "").casefold() in ("read", "skimmed"):
         reference.reading_status = "read"
+    priority = re.search(r"[1-3]", source.get("priority", ""))
+    reference.priority = int(priority.group(0)) if priority else 0
     reference.title = take("title")
     reference.authors = split_names(source.pop("author", ""))
     for name in ("year", "date"):

@@ -108,9 +108,14 @@ class DeepSummaryWidget(QWidget):
         self._status_label.clear()
         if self._shows_writing:
             self._status_label.setText("Writing\u2026")
-        self._redraw()
         if (paper.paper_id if paper else None) != previous_id:
+            self._view.clear()
+            self._redraw()
+            # Inserting text moves the view to the end of it, also once it is laid out.
+            self._view.moveCursor(QTextCursor.MoveOperation.Start)
             self._view.verticalScrollBar().setValue(0)
+        else:
+            self._redraw()
         self._update_buttons()
 
     def _stored_text(self) -> str:

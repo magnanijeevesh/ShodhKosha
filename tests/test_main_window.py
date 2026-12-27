@@ -118,6 +118,49 @@ class MainWindowTests(unittest.TestCase):
         dialog._open(0)
         self.assertEqual(self.window._selected_paper().paper_id, paper.paper_id)
 
+    def test_smart_collection_follows_the_reading_marks(self) -> None:
+        from shodhkosha.smart_collection_dialog import SmartCollectionDialog
+
+        paper = self.database.add_paper(None, None, title="Gold", authors=["Ada Lovelace"])
+        self.database.add_paper(None, None, title="Silver")
+
+        def fill_in(dialog) -> bool:
+            self.assertFalse(dialog._buttons.buttons()[0].isEnabled())
+            dialog._name_field.setText("To read")
+            dialog._author_field.setText("love")
+            dialog._status_box.setCurrentIndex(dialog._status_box.findData("to_read"))
+            self.assertIn("0 references", dialog._count_label.text())
+            return True
+
+        with mock.patch.object(SmartCollectionDialog, "exec", fill_in):
+            self.window._edit_smart_collection()
+        self.assertEqual(self.window._paper_model.rowCount(), 0)
+        self.window._mark_papers(self.database.set_reading_status, [paper.paper_id], "to_read")
+        self.window._mark_papers(self.database.set_rating, [paper.paper_id], 3)
+        self.window._mark_papers(self.database.set_priority, [paper.paper_id], 1)
+        model = self.window._paper_model
+        self.assertEqual([p.title for p in model.all_papers()], ["Gold"])
+        self.assertEqual(model.data(model.index(0, model.STARS_COLUMN)), "\u2605\u2605\u2605")
+        self.assertEqual(model.data(model.index(0, model.READ_COLUMN)), "\u25cb !!!")
+        self.window._search_field.setText("silver")
+        self.window._refresh_paper_list()  # the search looks inside the smart collection
+        self.assertEqual(model.rowCount(), 0)
+
+        # Opening the rules again shows them, and saving unchanged keeps them.
+        [saved] = self.database.list_smart_collections()
+        dialog = SmartCollectionDialog(lambda _c: 0, [], saved.name, saved.criteria)
+        self.assertEqual(dialog.criteria(), saved.criteria)
+
+    def test_hidden_columns_are_remembered(self) -> None:
+        column = self.window._paper_model.TAGS_COLUMN
+        self.window._set_column_shown(column, False)
+        from shodhkosha.main_window import MainWindow
+
+        other = MainWindow(self.database, self.storage)
+        self.addCleanup(other.close)
+        self.assertTrue(other._paper_table.isColumnHidden(column))
+        self.assertFalse(other._paper_table.isColumnHidden(0))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -136,6 +136,8 @@ def import_references(
                 paper = give_key(paper, reference.citation_key)
                 if reference.rating:
                     database.set_rating([paper.paper_id], reference.rating)
+                if reference.priority:
+                    database.set_priority([paper.paper_id], reference.priority)
                 if reference.reading_status:
                     database.set_reading_status([paper.paper_id], reference.reading_status)
             report.added_ids.append(paper.paper_id)

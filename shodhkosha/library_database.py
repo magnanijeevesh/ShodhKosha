@@ -23,7 +23,7 @@ import os
 import re
 import sqlite3
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Iterable, Iterator, Mapping, Optional, Sequence, Union
@@ -33,6 +33,7 @@ SCHEMA_VERSION = 5
 ANNOTATION_TYPES = ("highlight", "note", "text")
 READING_STATUSES = ("", "to_read", "reading", "read")
 MAXIMUM_RATING = 5
+PRIORITIES = (0, 1, 2, 3)  # none, high, medium, low
 
 _EDITABLE_PAPER_FIELDS = frozenset(
     {
@@ -217,6 +218,8 @@ ALTER TABLE papers ADD COLUMN reading_status TEXT NOT NULL DEFAULT ''
     CHECK (reading_status IN ('', 'to_read', 'reading', 'read'));
 ALTER TABLE papers ADD COLUMN rating INTEGER NOT NULL DEFAULT 0
     CHECK (rating BETWEEN 0 AND 5);
+ALTER TABLE papers ADD COLUMN priority INTEGER NOT NULL DEFAULT 0
+    CHECK (priority BETWEEN 0 AND 3);
 
 CREATE TABLE deep_summaries (
     paper_id    INTEGER PRIMARY KEY REFERENCES papers(paper_id) ON DELETE CASCADE,
@@ -323,6 +326,7 @@ class Paper:
     extra_fields: Mapping[str, str] = field(default_factory=dict)  # other BibTeX fields
     reading_status: str = ""  # one of READING_STATUSES
     rating: int = 0  # stars, 0 (none) to 5
+    priority: int = 0  # one of PRIORITIES
 
     @property
     def has_pdf(self) -> bool:
@@ -404,6 +408,8 @@ class PaperFilter:
     tag_names: tuple[str, ...] = ()  # every one of these tags
     reading_status: Optional[str] = None
     minimum_rating: int = 0
+    priority: Optional[int] = None
+    author: str = ""
     year_from: Optional[int] = None
     year_to: Optional[int] = None
     has_pdf: Optional[bool] = None
@@ -878,6 +884,19 @@ class LibraryDatabase:
         tag_name = _normalize_name(new_name)
         try:
             with self.transaction():
+                old = self._connection.execute(
+                    "SELECT name FROM tags WHERE tag_id = ?", (tag_id,)
+                ).fetchone()
+                for smart in self.list_smart_collections() if old is not None else ():
+                    names = smart.criteria.tag_names
+                    if old["name"].casefold() in {name.casefold() for name in names}:
+                        renamed = tuple(
+                            tag_name if name.casefold() == old["name"].casefold() else name
+                            for name in names
+                        )
+                        self.save_smart_collection(
+                            smart.name, replace(smart.criteria, tag_names=renamed), smart.smart_id
+                        )
                 cursor = self._connection.execute(
                     "UPDATE tags SET name = ? WHERE tag_id = ?", (tag_name, tag_id)
                 )
@@ -1051,6 +1070,14 @@ class LibraryDatabase:
             add("p.reading_status = ?", paper_filter.reading_status)
         if paper_filter.minimum_rating:
             add("p.rating >= ?", paper_filter.minimum_rating)
+        if paper_filter.priority is not None:
+            add("p.priority = ?", paper_filter.priority)
+        author_expression = _build_match_expression(paper_filter.author)
+        if author_expression:
+            add(
+                "p.paper_id IN (SELECT rowid FROM paper_search WHERE paper_search MATCH ?)",
+                f"authors : ({author_expression})",
+            )
         if paper_filter.year_from is not None:
             add("p.publication_year >= ?", paper_filter.year_from)
         if paper_filter.year_to is not None:
@@ -1135,6 +1162,15 @@ class LibraryDatabase:
             self._connection.executemany(
                 "UPDATE papers SET rating = ? WHERE paper_id = ?",
                 [(rating, paper_id) for paper_id in paper_ids],
+            )
+
+    def set_priority(self, paper_ids: Iterable[int], priority: int) -> None:
+        if priority not in PRIORITIES:
+            raise ValueError(f"Unknown priority: {priority}")
+        with self.transaction():
+            self._connection.executemany(
+                "UPDATE papers SET priority = ? WHERE paper_id = ?",
+                [(priority, paper_id) for paper_id in paper_ids],
             )
 
     def update_paper_file(
@@ -1234,6 +1270,8 @@ class LibraryDatabase:
             self.update_paper_metadata(kept_id, **{"extra_fields": extra_fields, **changes})
             self.set_rating([kept_id], max(paper.rating for paper in [kept, *others]))
             self.set_reading_status([kept_id], status)
+            priorities = [paper.priority for paper in [kept, *others] if paper.priority]
+            self.set_priority([kept_id], min(priorities, default=0))
             if folder_id is not None:
                 self.set_paper_folder(kept_id, folder_id)
             if citation_key is not None:
@@ -1301,6 +1339,7 @@ class LibraryDatabase:
                 extra_fields=json.loads(row["extra_fields_json"]),
                 reading_status=row["reading_status"],
                 rating=row["rating"],
+                priority=row["priority"],
             )
             for row in rows
         ]

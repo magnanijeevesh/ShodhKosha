@@ -96,6 +96,11 @@ from shodhkosha.reference_import import (
     import_references,
     reference_from_record,
 )
+from shodhkosha.smart_collection_dialog import (
+    PRIORITY_LABELS,
+    STATUS_LABELS,
+    SmartCollectionDialog,
+)
 from shodhkosha.text_index_queue import TextIndexQueue
 from shodhkosha.theme import DARK_THEME, LIGHT_THEME, apply_theme, normalize_theme_name
 
@@ -106,8 +111,12 @@ _FILTER_UNFILED = "unfiled"
 _FILTER_FOLDER = "folder"
 _FILTER_TAG = "tag"
 _FILTER_COLLECTION = "collection"
+_FILTER_SMART = "smart"
 _SIDEBAR_HEADING = "heading"
 _COLLECTIONS_HEADING_ID = -1  # item id that marks the Collections heading
+_SMART_HEADING_ID = -2
+_STATUS_SYMBOLS = {"": "", "to_read": "\u25cb", "reading": "\u25d0", "read": "\u2713"}
+_PRIORITY_SYMBOLS = {0: "", 1: "!!!", 2: "!!", 3: "!"}
 PAPER_IDS_MIME_TYPE = "application/x-shodhkosha-paper-ids"
 
 _FILTER_ROLE = Qt.ItemDataRole.UserRole
@@ -162,8 +171,9 @@ def _format_authors(authors: Sequence[str]) -> str:
 class PaperTableModel(QAbstractTableModel):
     """Read-only table of papers for the reference list."""
 
-    COLUMN_TITLES = ("Title", "Authors", "Year", "Folder", "Tags")
-    TITLE_COLUMN, AUTHORS_COLUMN, YEAR_COLUMN, FOLDER_COLUMN, TAGS_COLUMN = range(5)
+    COLUMN_TITLES = ("Title", "Authors", "Year", "Folder", "Tags", "Read", "Stars")
+    (TITLE_COLUMN, AUTHORS_COLUMN, YEAR_COLUMN, FOLDER_COLUMN, TAGS_COLUMN, READ_COLUMN,
+     STARS_COLUMN) = range(7)
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -232,15 +242,30 @@ class PaperTableModel(QAbstractTableModel):
                 return paper.folder_name or ""
             if column == self.TAGS_COLUMN:
                 return ", ".join(paper.tags)
+            if column == self.READ_COLUMN:
+                symbols = (_STATUS_SYMBOLS[paper.reading_status], _PRIORITY_SYMBOLS[paper.priority])
+                return " ".join(symbol for symbol in symbols if symbol)
+            if column == self.STARS_COLUMN:
+                return "\u2605" * paper.rating
         elif role == _SORT_ROLE:
             if column == self.YEAR_COLUMN:
                 return paper.publication_year or 0
+            if column == self.STARS_COLUMN:
+                return paper.rating
+            if column == self.READ_COLUMN:  # what to read next first
+                order = ("reading", "to_read", "", "read").index(paper.reading_status)
+                return order * 10 + (paper.priority or 4)
             return str(self.data(index, Qt.ItemDataRole.DisplayRole) or "").casefold()
         elif role == Qt.ItemDataRole.ToolTipRole:
             if column == self.TITLE_COLUMN:
                 return paper.summary or paper.title
             if column == self.AUTHORS_COLUMN:
                 return "; ".join(paper.authors)
+            if column == self.READ_COLUMN and (paper.reading_status or paper.priority):
+                return (
+                    f"Reading status: {STATUS_LABELS[paper.reading_status]}\n"
+                    f"Priority: {PRIORITY_LABELS[paper.priority]}"
+                )
         elif role == Qt.ItemDataRole.TextAlignmentRole and column == self.YEAR_COLUMN:
             return Qt.AlignmentFlag.AlignCenter
         return None
@@ -387,6 +412,12 @@ class MainWindow(QMainWindow):
         )
         self._new_collection_action.triggered.connect(
             lambda _checked=False: self._create_collection()
+        )
+
+        self._new_smart_action = QAction("New Smart Collection\u2026", self)
+        self._new_smart_action.setToolTip("A collection that fills itself by rules you set")
+        self._new_smart_action.triggered.connect(
+            lambda _checked=False: self._edit_smart_collection()
         )
 
         self._choose_library_action = QAction("Choose Library Folder\u2026", self)
@@ -606,10 +637,14 @@ class MainWindow(QMainWindow):
         header = self._paper_table.horizontalHeader()
         header.setHighlightSections(False)
         header.setSectionResizeMode(PaperTableModel.TITLE_COLUMN, QHeaderView.ResizeMode.Stretch)
-        self._paper_table.setColumnWidth(PaperTableModel.AUTHORS_COLUMN, 130)
+        self._paper_table.setColumnWidth(PaperTableModel.AUTHORS_COLUMN, 115)
         self._paper_table.setColumnWidth(PaperTableModel.YEAR_COLUMN, 52)
-        self._paper_table.setColumnWidth(PaperTableModel.FOLDER_COLUMN, 95)
-        self._paper_table.setColumnWidth(PaperTableModel.TAGS_COLUMN, 100)
+        self._paper_table.setColumnWidth(PaperTableModel.FOLDER_COLUMN, 78)
+        self._paper_table.setColumnWidth(PaperTableModel.TAGS_COLUMN, 78)
+        self._paper_table.setColumnWidth(PaperTableModel.READ_COLUMN, 46)
+        self._paper_table.setColumnWidth(PaperTableModel.STARS_COLUMN, 70)
+        header.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        header.customContextMenuRequested.connect(self._show_column_menu)
         self._paper_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self._paper_table.customContextMenuRequested.connect(self._show_paper_menu)
         self._paper_table.selectionModel().selectionChanged.connect(
@@ -732,6 +767,36 @@ class MainWindow(QMainWindow):
             if value is not None:
                 restore(value)
 
+        hidden = str(settings.value("window/hidden_columns", "") or "").split("|")
+        for column, title in enumerate(PaperTableModel.COLUMN_TITLES):
+            if column != PaperTableModel.TITLE_COLUMN and title in hidden:
+                self._paper_table.setColumnHidden(column, True)
+
+    def _show_column_menu(self, position) -> None:
+        """Right-clicking the column titles chooses which columns to show."""
+        header = self._paper_table.horizontalHeader()
+        menu = QMenu(self)
+        for column, title in enumerate(PaperTableModel.COLUMN_TITLES):
+            if column == PaperTableModel.TITLE_COLUMN:
+                continue
+            action = menu.addAction(title)
+            action.setCheckable(True)
+            action.setChecked(not header.isSectionHidden(column))
+            action.toggled.connect(
+                lambda shown, column=column: self._set_column_shown(column, shown)
+            )
+        menu.exec(header.mapToGlobal(position))
+
+    def _set_column_shown(self, column: int, shown: bool) -> None:
+        self._paper_table.setColumnHidden(column, not shown)
+        QSettings().setValue(
+            "window/hidden_columns",
+            "|".join(
+                title for number, title in enumerate(PaperTableModel.COLUMN_TITLES)
+                if self._paper_table.isColumnHidden(number)
+            ),
+        )
+
     def closeEvent(self, event) -> None:  # noqa: N802
         if not self._resolve_unsaved_changes():
             event.ignore()
@@ -741,6 +806,7 @@ class MainWindow(QMainWindow):
         settings.setValue("window/main_splitter_v2", self._main_splitter.saveState())
         settings.setValue("window/document_splitter", self._document_splitter.saveState())
         self._heartbeat_timer.stop()
+        self._search_timer.stop()
         self._ai_queue.finish_background_work()
         self._text_index_queue.finish_background_work()
         self._markdown_queue.finish_background_work()
@@ -804,6 +870,16 @@ class MainWindow(QMainWindow):
                 collection.collection_id,
             )
 
+        smart_heading = add_item(
+            self._sidebar, "Smart Collections", None, _SIDEBAR_HEADING, _SMART_HEADING_ID
+        )
+        smart_heading.setToolTip(0, "Right-click to make a collection that fills itself by rules")
+        for smart in self._database.list_smart_collections():
+            add_item(
+                smart_heading, smart.name, len(self._database.search_papers(smart.criteria)),
+                _FILTER_SMART, smart.smart_id,
+            )
+
         folders_heading = add_item(self._sidebar, "Folders", None, _SIDEBAR_HEADING)
         for folder in self._database.list_folders():
             add_item(folders_heading, folder.name, folder.paper_count, _FILTER_FOLDER,
@@ -861,9 +937,14 @@ class MainWindow(QMainWindow):
             self._add_collection_menu_entries(menu, item_id)
         elif kind == _SIDEBAR_HEADING and item_id == _COLLECTIONS_HEADING_ID:
             menu.addAction(self._new_collection_action)
+        elif kind == _SIDEBAR_HEADING and item_id == _SMART_HEADING_ID:
+            menu.addAction(self._new_smart_action)
+        elif kind == _FILTER_SMART:
+            self._add_smart_menu_entries(menu, item_id)
         else:
             menu.addAction(self._new_folder_action)
             menu.addAction(self._new_collection_action)
+            menu.addAction(self._new_smart_action)
             if kind in (_FILTER_FOLDER, _FILTER_TAG):
                 noun = "Folder" if kind == _FILTER_FOLDER else "Tag"
                 menu.addSeparator()
@@ -1064,6 +1145,69 @@ class MainWindow(QMainWindow):
         self._database.delete_collection(collection.collection_id)
         self._refresh_everything()
 
+    def _smart_collection(self, smart_id: int):
+        return next(
+            (s for s in self._database.list_smart_collections() if s.smart_id == smart_id), None
+        )
+
+    def _add_smart_menu_entries(self, menu: QMenu, smart_id: int) -> None:
+        smart = self._smart_collection(smart_id)
+        if smart is None:
+            return
+        menu.addAction(self._new_smart_action)
+        menu.addSeparator()
+        menu.addAction("Export to BibTeX\u2026").triggered.connect(
+            lambda _checked=False: self._write_bibtex_file(
+                self._database.search_papers(smart.criteria),
+                sanitize_file_name(smart.name, "references") + ".bib",
+            )
+        )
+        menu.addSeparator()
+        for text, handler in (
+            ("Edit Smart Collection\u2026", lambda: self._edit_smart_collection(smart)),
+            ("Delete Smart Collection\u2026", lambda: self._delete_smart_collection(smart)),
+        ):
+            action = menu.addAction(text)
+            action.setEnabled(not self._is_read_only)
+            action.triggered.connect(lambda _checked=False, run=handler: run())
+
+    def _edit_smart_collection(self, smart=None) -> None:
+        """Make a smart collection, or change ``smart``."""
+        if self._refuse_if_read_only():
+            return
+        details = (smart.name, smart.criteria) if smart is not None else ()
+        dialog = SmartCollectionDialog(
+            lambda criteria: len(self._database.search_papers(criteria)),
+            [tag.name for tag in self._database.list_tags()],
+            *details,
+            parent=self,
+        )
+        while dialog.exec():
+            try:
+                saved = self._database.save_smart_collection(
+                    dialog.name, dialog.criteria(), smart.smart_id if smart is not None else None
+                )
+            except DuplicateNameError as error:
+                QMessageBox.information(self, APPLICATION_NAME, str(error))
+                continue
+            self._active_filter = (_FILTER_SMART, saved.smart_id)
+            self._refresh_everything()
+            break
+        dialog.deleteLater()
+
+    def _delete_smart_collection(self, smart) -> None:
+        answer = QMessageBox.question(
+            self,
+            APPLICATION_NAME,
+            f"Delete the smart collection \u201c{smart.name}\u201d?\n\n"
+            "Its references stay in the library.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self._database.delete_smart_collection(smart.smart_id)
+            self._refresh_everything()
+
     def _export_collection_bibtex(self, collection_id: int) -> None:
         try:
             collection = self._database.get_collection(collection_id)
@@ -1119,6 +1263,7 @@ class MainWindow(QMainWindow):
             self._new_reference_action,
             self._new_folder_action,
             self._new_collection_action,
+            self._new_smart_action,
             self._tidy_names_action,
             self._automatic_lookup_action,
             self._convert_all_action,
@@ -1396,7 +1541,11 @@ class MainWindow(QMainWindow):
             selected_paper = self._selected_paper()
             select_paper_id = selected_paper.paper_id if selected_paper else None
 
-        papers = self._database.search_papers(self._current_filter())
+        kind, item_id = self._active_filter
+        smart = self._smart_collection(item_id) if kind == _FILTER_SMART else None
+        papers = self._database.search_papers(
+            self._current_filter(), smart.criteria if smart is not None else None
+        )
         self._is_refreshing_list = True
         self._paper_model.set_papers(papers)
 
@@ -1605,6 +1754,7 @@ class MainWindow(QMainWindow):
             remove_from_action.triggered.connect(
                 lambda _checked=False: self._remove_papers_from_collection(active_id, selected_ids)
             )
+        self._add_reading_menus(menu, selected_papers, count_text)
         analyze_action = menu.addAction("Re-analyze with AI")
         analyze_action.setEnabled(not self._is_read_only)
         analyze_action.triggered.connect(
@@ -1644,6 +1794,36 @@ class MainWindow(QMainWindow):
             attach_action.triggered.connect(lambda _checked=False: self._attach_pdf(paper))
             menu.insertAction(open_action, attach_action)
         menu.exec(self._paper_table.viewport().mapToGlobal(position))
+
+    def _add_reading_menus(self, menu: QMenu, papers: Sequence[Paper], count_text: str) -> None:
+        paper_ids = [paper.paper_id for paper in papers]
+        for title, labels, attribute, store in (
+            ("Reading Status", STATUS_LABELS, "reading_status", self._database.set_reading_status),
+            ("Priority", PRIORITY_LABELS, "priority", self._database.set_priority),
+            (
+                "Stars",
+                {number: "\u2605" * number or "None" for number in range(5, -1, -1)},
+                "rating",
+                self._database.set_rating,
+            ),
+        ):
+            submenu = menu.addMenu(f"{title}{count_text}")
+            submenu.setEnabled(not self._is_read_only)
+            current = {getattr(paper, attribute) for paper in papers}
+            for value, label in labels.items():
+                action = submenu.addAction(label)
+                action.setCheckable(True)
+                action.setChecked(current == {value})
+                action.triggered.connect(
+                    lambda _checked=False, store=store, value=value:
+                    self._mark_papers(store, paper_ids, value)
+                )
+
+    def _mark_papers(self, store, paper_ids: Sequence[int], value) -> None:
+        if self._refuse_if_read_only():
+            return
+        store(paper_ids, value)
+        self._refresh_everything(reload_inspector=False)
 
     def _remove_paper(self, paper: Paper) -> None:
         if self._refuse_if_read_only():
