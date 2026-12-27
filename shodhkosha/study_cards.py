@@ -11,9 +11,9 @@ from typing import Any, Optional, Sequence
 
 from pydantic import BaseModel, Field, ValidationError
 
+from shodhkosha.local_models import AUTOMATIC_MODEL, resolve_model
 from shodhkosha.paper_analysis import (
     CONTEXT_WINDOW_TOKENS,
-    DEFAULT_MODEL_NAME,
     AiError,
     AiResponseError,
     create_local_client,
@@ -46,7 +46,7 @@ class StudyCardRequest:
 
     pages: Sequence[tuple[int, str]]
     card_count: int = DEFAULT_CARD_COUNT
-    model_name: str = DEFAULT_MODEL_NAME
+    model_name: str = AUTOMATIC_MODEL
 
 
 def _labelled_text(request: StudyCardRequest) -> str:
@@ -85,9 +85,12 @@ def request_study_cards(
         raise AiResponseError("Those pages have too little readable text to make cards from.")
     if client is None:
         client = create_local_client()
+    model_name = request.model_name
     try:
+        model_name = resolve_model(client, request.model_name)
         response = client.chat(
-            model=request.model_name,
+            model=model_name,
+            think=False,
             messages=build_messages(request),
             format=GeneratedDeck.model_json_schema(),
             options={"temperature": 0.2, "num_ctx": CONTEXT_WINDOW_TOKENS},
@@ -96,7 +99,7 @@ def request_study_cards(
     except AiError:
         raise
     except Exception as error:
-        raise translate_client_error(error, request.model_name) from error
+        raise translate_client_error(error, model_name) from error
 
     try:
         deck = GeneratedDeck.model_validate_json(content)

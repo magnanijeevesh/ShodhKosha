@@ -23,7 +23,8 @@ from PyQt6.QtWidgets import (
 from shodhkosha.ai_analysis_worker import MODEL_SETTING_KEY
 from shodhkosha.library_database import LibraryDatabase, Paper, RecordNotFoundError, StudyCard
 from shodhkosha.library_storage import sanitize_file_name
-from shodhkosha.paper_analysis import DEFAULT_MODEL_NAME, AiError
+from shodhkosha.local_models import AUTOMATIC_MODEL
+from shodhkosha.paper_analysis import AiError
 from shodhkosha.study_cards import StudyCardRequest, export_anki_text, request_study_cards
 
 _CARD_ROLE = Qt.ItemDataRole.UserRole
@@ -207,7 +208,7 @@ class StudyCardsWidget(QWidget):
         ]
         request = StudyCardRequest(
             pages=pages,
-            model_name=self._database.get_setting(MODEL_SETTING_KEY, DEFAULT_MODEL_NAME),
+            model_name=self._database.get_setting(MODEL_SETTING_KEY, AUTOMATIC_MODEL),
         )
         self._worker = StudyCardWorker(self._paper.paper_id, request, self)
         self._worker.cards_ready.connect(self._on_cards_ready)

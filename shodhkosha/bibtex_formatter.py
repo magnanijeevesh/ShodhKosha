@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from dataclasses import dataclass
-from typing import Iterable, Optional
+from typing import Collection, Iterable, Optional
 
 from shodhkosha.library_database import Paper
 
@@ -60,7 +60,10 @@ def _ascii_letters(text: str) -> str:
 
 
 def bibtex_key(paper: Paper) -> str:
-    """Citation key such as 'lovelace2021photothermal'."""
+    """A suggested citation key such as 'lovelace2021photothermal'.
+
+    A reference's real key is ``paper.citation_key`` once one is assigned.
+    """
     family = _ascii_letters(parse_author_name(paper.authors[0]).family) if paper.authors else ""
     year = str(paper.publication_year) if paper.publication_year else ""
     title_word = ""
@@ -70,6 +73,17 @@ def bibtex_key(paper: Paper) -> str:
             title_word = candidate
             break
     return f"{family}{year}{title_word}" or f"reference{paper.paper_id}"
+
+
+def make_unique_key(key: str, used_keys: Collection[str]) -> str:
+    """``key``, or key-b, key-c, ... if taken. ``used_keys`` must be casefolded."""
+    candidate = key
+    occurrence = 1
+    while candidate.casefold() in used_keys:
+        suffix = chr(ord("a") + occurrence) if occurrence < 26 else str(occurrence + 1)
+        candidate = f"{key}-{suffix}"
+        occurrence += 1
+    return candidate
 
 
 def _escape(text: str) -> str:
@@ -113,21 +127,22 @@ def format_bibtex_entry(paper: Paper, key: Optional[str] = None) -> str:
     else:
         entry_type = "misc"
     width = max(len(name) for name, _ in fields)
-    lines = [f"@{entry_type}{{{key or bibtex_key(paper)},"]
+    lines = [f"@{entry_type}{{{key or paper.citation_key or bibtex_key(paper)},"]
     lines += [f"  {name.ljust(width)} = {{{value}}}," for name, value in fields]
     lines.append("}")
     return "\n".join(lines)
 
 
 def export_bibtex(papers: Iterable[Paper]) -> str:
-    """A complete .bib file. Repeated keys get a suffix: key, key-b, key-c, ..."""
-    used_keys: dict[str, int] = {}
+    """A complete .bib file. References keep their assigned citation keys; any
+    without one get a suggested key that no other entry in the file uses."""
+    papers = list(papers)
+    used_keys = {paper.citation_key.casefold() for paper in papers if paper.citation_key}
     entries = []
     for paper in papers:
-        key = bibtex_key(paper)
-        occurrence = used_keys.get(key, 0)
-        used_keys[key] = occurrence + 1
-        if occurrence:
-            key = f"{key}-{chr(ord('a') + occurrence) if occurrence < 26 else occurrence + 1}"
+        key = paper.citation_key
+        if not key:
+            key = make_unique_key(bibtex_key(paper), used_keys)
+            used_keys.add(key.casefold())
         entries.append(format_bibtex_entry(paper, key))
     return "\n\n".join(entries) + ("\n" if entries else "")

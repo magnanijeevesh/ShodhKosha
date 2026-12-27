@@ -38,6 +38,9 @@ class FakeClient:
         self.error = error
         self.calls = []
 
+    def list(self):
+        return {"models": [{"model": "qwen3.5:9b"}]}
+
     def chat(self, **arguments):
         self.calls.append(arguments)
         if self.error is not None:
@@ -82,7 +85,10 @@ class PromptTests(unittest.TestCase):
         self.assertIn("Ollama is not running", str(raised.exception))
 
         with self.assertRaises(AiUnavailableError) as raised:
-            request_analysis(request, FakeClient(error=ModelMissingError("not found")))
+            request_analysis(
+                AnalysisRequest(PAPER_TEXT, model_name="llama3.2"),
+                FakeClient(error=ModelMissingError("not found")),
+            )
         self.assertIn("ollama pull llama3.2", str(raised.exception))
 
         with self.assertRaises(AiResponseError):

@@ -19,9 +19,16 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from shodhkosha.bibtex_formatter import bibtex_key
+from shodhkosha.citation_keys import assign_citation_keys, normalize_citation_key
 from shodhkosha.doi_lookup import BibliographicRecord, DoiLookupError, normalize_doi
 from shodhkosha.doi_lookup_worker import DoiLookupWorker
-from shodhkosha.library_database import LibraryDatabase, Paper
+from shodhkosha.library_database import (
+    DuplicateCitationKeyError,
+    LibraryDatabase,
+    Paper,
+    RecordNotFoundError,
+)
 
 _LOOKUP_BUTTON_TEXT = "Look Up DOI Online"
 _LOOKUP_WAIT_MILLISECONDS = 11000
@@ -58,6 +65,11 @@ class MetadataInspectorWidget(QWidget):
         self._pages_field = QLineEdit(self)
         self._doi_field = QLineEdit(self)
         self._publisher_field = QLineEdit(self)
+        self._citation_key_field = QLineEdit(self)
+        self._citation_key_field.setToolTip(
+            "The key for \\cite{\u2026}. It is fixed when the details are verified or first\n"
+            "exported, and only changes if you edit it here."
+        )
         self._folder_field = QComboBox(self)
         self._folder_field.setEditable(True)
         self._folder_field.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
@@ -92,9 +104,10 @@ class MetadataInspectorWidget(QWidget):
         add_pair_row(3, "Volume", self._volume_field, "Issue", self._issue_field)
         add_pair_row(4, "Pages", self._pages_field, "DOI", self._doi_field)
         add_pair_row(5, "Publisher", self._publisher_field, "Folder", self._folder_field)
-        add_wide_row(6, "Tags", self._tags_field)
-        grid.addWidget(self._create_label("Summary"), 7, 0, Qt.AlignmentFlag.AlignTop)
-        grid.addWidget(self._summary_field, 7, 1, 1, 3)
+        add_wide_row(6, "Cite key", self._citation_key_field)
+        add_wide_row(7, "Tags", self._tags_field)
+        grid.addWidget(self._create_label("Summary"), 8, 0, Qt.AlignmentFlag.AlignTop)
+        grid.addWidget(self._summary_field, 8, 1, 1, 3)
 
         self._verified_checkbox = QCheckBox("Details verified", self)
         self._verified_checkbox.setToolTip(
@@ -134,7 +147,8 @@ class MetadataInspectorWidget(QWidget):
         for text_field in (
             self._title_field, self._authors_field, self._year_field, self._journal_field,
             self._volume_field, self._issue_field, self._pages_field, self._doi_field,
-            self._publisher_field, self._tags_field, self._summary_field,
+            self._publisher_field, self._citation_key_field, self._tags_field,
+            self._summary_field,
         ):
             text_field.setReadOnly(read_only)
         for control in (self._folder_field, self._verified_checkbox):
@@ -167,12 +181,27 @@ class MetadataInspectorWidget(QWidget):
         self._pages_field.setText(paper.pages if paper else "")
         self._doi_field.setText(paper.doi if paper else "")
         self._publisher_field.setText(paper.publisher if paper else "")
+        self._citation_key_field.setText(paper.citation_key if paper else "")
+        self._citation_key_field.setPlaceholderText(
+            f"{bibtex_key(paper)} (not fixed yet)" if paper else ""
+        )
         self._folder_field.setCurrentText((paper.folder_name or "") if paper else "")
         self._tags_field.setText(", ".join(paper.tags) if paper else "")
         self._summary_field.setPlainText(paper.summary if paper else "")
         self._verified_checkbox.setChecked(bool(paper and paper.metadata_verified))
         self._title_field.setCursorPosition(0)
         self._update_lookup_button()
+
+    def refresh_citation_key(self) -> None:
+        """Show a key that was assigned while this paper was open, for example by
+        an export. Anything the user has typed in the field is kept."""
+        if self._paper is None or self._citation_key_field.text():
+            return
+        try:
+            paper = self._database.get_paper(self._paper.paper_id)
+        except RecordNotFoundError:
+            return
+        self._citation_key_field.setText(paper.citation_key)
 
     # --------------------------------------------------------------- DOI lookup
 
@@ -245,24 +274,38 @@ class MetadataInspectorWidget(QWidget):
         year_text = self._year_field.text().strip()
         folder_name = " ".join(self._folder_field.currentText().split())
 
-        with self._database.transaction():
-            self._database.update_paper_metadata(
-                paper_id,
-                title=self._title_field.text().strip(),
-                authors=_split_list(self._authors_field.text(), ";"),
-                publication_year=int(year_text) if year_text else None,
-                journal=self._journal_field.text().strip(),
-                volume=self._volume_field.text().strip(),
-                issue=self._issue_field.text().strip(),
-                pages=self._pages_field.text().strip(),
-                doi=self._doi_field.text().strip(),
-                publisher=self._publisher_field.text().strip(),
-                summary=self._summary_field.toPlainText().strip(),
-                metadata_verified=self._verified_checkbox.isChecked(),
-            )
-            folder_id = (
-                self._database.get_or_create_folder(folder_name).folder_id if folder_name else None
-            )
-            self._database.set_paper_folder(paper_id, folder_id)
-            self._database.set_paper_tags(paper_id, _split_list(self._tags_field.text(), ","))
+        try:
+            citation_key = normalize_citation_key(self._citation_key_field.text())
+            with self._database.transaction():
+                self._write_details(paper_id, year_text, folder_name, citation_key)
+        except (ValueError, DuplicateCitationKeyError) as error:
+            self.status_message.emit(f"Not saved. {error}")
+            self._citation_key_field.setFocus()
+            return
         self.paper_saved.emit(paper_id)
+
+    def _write_details(
+        self, paper_id: int, year_text: str, folder_name: str, citation_key: str
+    ) -> None:
+        self._database.update_paper_metadata(
+            paper_id,
+            title=self._title_field.text().strip(),
+            authors=_split_list(self._authors_field.text(), ";"),
+            publication_year=int(year_text) if year_text else None,
+            journal=self._journal_field.text().strip(),
+            volume=self._volume_field.text().strip(),
+            issue=self._issue_field.text().strip(),
+            pages=self._pages_field.text().strip(),
+            doi=self._doi_field.text().strip(),
+            publisher=self._publisher_field.text().strip(),
+            summary=self._summary_field.toPlainText().strip(),
+            metadata_verified=self._verified_checkbox.isChecked(),
+        )
+        folder_id = (
+            self._database.get_or_create_folder(folder_name).folder_id if folder_name else None
+        )
+        self._database.set_paper_folder(paper_id, folder_id)
+        self._database.set_paper_tags(paper_id, _split_list(self._tags_field.text(), ","))
+        self._database.set_citation_key(paper_id, citation_key)
+        if not citation_key and self._verified_checkbox.isChecked():
+            assign_citation_keys(self._database, [self._database.get_paper(paper_id)])

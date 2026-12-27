@@ -28,6 +28,9 @@ class FakeClient:
         self.error = error
         self.calls = []
 
+    def list(self):
+        return {"models": [{"model": "qwen3.5:9b"}]}
+
     def chat(self, **arguments):
         self.calls.append(arguments)
         if self.error is not None:

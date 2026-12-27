@@ -15,8 +15,8 @@ from typing import Iterable, Optional
 from PyQt6.QtCore import QObject, QThread, pyqtSignal
 
 from shodhkosha.library_database import LibraryDatabase, Paper, RecordNotFoundError
+from shodhkosha.local_models import AUTOMATIC_MODEL
 from shodhkosha.paper_analysis import (
-    DEFAULT_MODEL_NAME,
     MINIMUM_TEXT_LENGTH,
     AiError,
     AiUnavailableError,
@@ -100,6 +100,10 @@ class AiAnalysisQueue(QObject):
             except RecordNotFoundError:
                 self._completed_count += 1
                 continue  # removed from the library while waiting
+            if not paper.has_pdf:
+                self._completed_count += 1
+                self.message_reported.emit(f"“{paper.title}” has no PDF for the AI to read.")
+                continue
             try:
                 request = self._build_request(paper)
             except PdfDocumentError as error:
@@ -140,7 +144,7 @@ class AiAnalysisQueue(QObject):
             highlights=[text for text in highlights if text],
             existing_folders=[folder.name for folder in self._database.list_folders()],
             existing_tags=[tag.name for tag in self._database.list_tags()],
-            model_name=self._database.get_setting(MODEL_SETTING_KEY, DEFAULT_MODEL_NAME),
+            model_name=self._database.get_setting(MODEL_SETTING_KEY, AUTOMATIC_MODEL),
         )
 
     def _stored_text_excerpt(self, paper_id: int) -> str:

@@ -182,6 +182,40 @@ class LibraryStorage:
             raise
         return ImportOutcome(paper, is_duplicate=False)
 
+    def attach_pdf(
+        self, paper: Paper, source_path: Union[str, Path], database: LibraryDatabase
+    ) -> Paper:
+        """Copy a PDF into the library for a reference that has none."""
+        source = Path(source_path)
+        if paper.has_pdf:
+            raise LibraryStorageError("This reference already has a PDF.")
+        reader = PdfDocumentService()
+        try:
+            reader.open(source)
+        except PdfDocumentError as error:
+            raise LibraryStorageError(str(error)) from error
+        finally:
+            reader.close()
+        file_hash = compute_file_hash(source)
+        existing_paper = database.find_paper_by_hash(file_hash)
+        if existing_paper is not None:
+            raise LibraryStorageError(
+                f"That PDF is already in the library as \u201c{existing_paper.title}\u201d."
+            )
+        stem = tidy_file_stem(paper) or sanitize_file_name(source.stem)
+        destination = unique_file_path(self.papers_directory, stem)
+        try:
+            shutil.copy2(source, destination)
+        except OSError as error:
+            raise LibraryStorageError(f"Could not copy '{source.name}': {error}") from error
+        try:
+            database.update_paper_file(paper.paper_id, destination, file_hash)
+            database.mark_text_indexed(paper.paper_id, False)
+        except Exception:
+            destination.unlink(missing_ok=True)
+            raise
+        return database.get_paper(paper.paper_id)
+
     def mirror_folders(self, database: LibraryDatabase) -> MirrorOutcome:
         """Move each PDF into ``papers/<folder name>/`` to match its folder.
 
@@ -192,6 +226,8 @@ class LibraryStorage:
         moved_files: dict[int, Path] = {}
         failed_file_names: list[str] = []
         for paper in database.search_papers():
+            if not paper.has_pdf:
+                continue
             current_path = Path(paper.file_path)
             target_directory = self.papers_directory
             if paper.folder_name:
@@ -228,7 +264,7 @@ class LibraryStorage:
         for paper in database.search_papers():
             current_path = Path(paper.file_path)
             target_stem = tidy_file_stem(paper)
-            if target_stem is None or not current_path.exists():
+            if target_stem is None or not paper.has_pdf or not current_path.exists():
                 continue
             if current_path.stem == target_stem or current_path.stem.startswith(f"{target_stem} ("):
                 continue
@@ -242,7 +278,10 @@ class LibraryStorage:
         return renamed_files
 
     def remove_paper(self, paper: Paper, database: LibraryDatabase) -> None:
-        """Delete a paper's record and its managed PDF copy."""
+        """Delete a paper's record and its managed PDF copy, if it has one."""
+        if not paper.has_pdf:
+            database.delete_paper(paper.paper_id)
+            return
         file_path = Path(paper.file_path)
         try:
             file_path.unlink(missing_ok=True)

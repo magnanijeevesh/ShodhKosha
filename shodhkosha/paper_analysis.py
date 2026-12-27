@@ -19,9 +19,9 @@ from typing import Any, Optional, Sequence
 from pydantic import BaseModel, Field, ValidationError
 
 from shodhkosha.library_database import LibraryDatabase, Paper
+from shodhkosha.local_models import AUTOMATIC_MODEL, resolve_model
 
 LOCAL_OLLAMA_HOST = "http://127.0.0.1:11434"
-DEFAULT_MODEL_NAME = "llama3.2"
 REQUEST_TIMEOUT_SECONDS = 300
 CONTEXT_WINDOW_TOKENS = 8192
 MINIMUM_TEXT_LENGTH = 200
@@ -81,7 +81,7 @@ class AnalysisRequest:
     highlights: list[str] = field(default_factory=list)
     existing_folders: list[str] = field(default_factory=list)
     existing_tags: list[str] = field(default_factory=list)
-    model_name: str = DEFAULT_MODEL_NAME
+    model_name: str = AUTOMATIC_MODEL  # empty: use an installed model
 
 
 class AiError(Exception):
@@ -136,7 +136,7 @@ def build_messages(request: AnalysisRequest) -> list[dict[str, str]]:
     ]
 
 
-def create_local_client() -> Any:
+def create_local_client(timeout_seconds: float = REQUEST_TIMEOUT_SECONDS) -> Any:
     """An Ollama client bound to this computer only."""
     try:
         import ollama
@@ -144,7 +144,7 @@ def create_local_client() -> Any:
         raise AiUnavailableError(
             "The 'ollama' Python package is not installed. Run: pip install ollama"
         ) from error
-    return ollama.Client(host=LOCAL_OLLAMA_HOST, timeout=REQUEST_TIMEOUT_SECONDS)
+    return ollama.Client(host=LOCAL_OLLAMA_HOST, timeout=timeout_seconds)
 
 
 def translate_client_error(error: Exception, model_name: str) -> AiError:
@@ -176,9 +176,12 @@ def request_analysis(request: AnalysisRequest, client: Optional[Any] = None) -> 
         )
     if client is None:
         client = create_local_client()
+    model_name = request.model_name
     try:
+        model_name = resolve_model(client, request.model_name)
         response = client.chat(
-            model=request.model_name,
+            model=model_name,
+            think=False,  # filing needs a short answer, not minutes of reasoning
             messages=build_messages(request),
             format=PaperAnalysis.model_json_schema(),
             options={"temperature": 0, "num_ctx": CONTEXT_WINDOW_TOKENS},
@@ -187,7 +190,7 @@ def request_analysis(request: AnalysisRequest, client: Optional[Any] = None) -> 
     except AiError:
         raise
     except Exception as error:
-        raise translate_client_error(error, request.model_name) from error
+        raise translate_client_error(error, model_name) from error
 
     try:
         return PaperAnalysis.model_validate_json(content)
@@ -223,7 +226,7 @@ def resolve_existing_name(candidate: str, existing_names: Sequence[str]) -> str:
 
 def _is_placeholder_title(paper: Paper) -> bool:
     title_key = _name_key(paper.title)
-    return not title_key or title_key == _name_key(Path(paper.file_path).stem)
+    return not title_key or paper.has_pdf and title_key == _name_key(Path(paper.file_path).stem)
 
 
 def _is_useful_tag(tag_name: str, folder_name: str) -> bool:

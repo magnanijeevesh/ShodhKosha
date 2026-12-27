@@ -27,7 +27,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Iterable, Iterator, Optional, Sequence, Union
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 ANNOTATION_TYPES = ("highlight", "note", "text")
 
@@ -153,8 +153,57 @@ CREATE TABLE collection_items (
 CREATE INDEX index_collection_items_paper ON collection_items(paper_id);
 """
 
+# Version 4: permanent citation keys, references without a PDF (file_path and
+# file_hash may be NULL, which needs the table rebuilt), and Markdown copies.
+# Must run with foreign keys off: dropping the old table would otherwise delete
+# every tag, annotation and collection entry that points to it.
+_SCHEMA_V4_SQL = """
+CREATE TABLE papers_new (
+    paper_id           INTEGER PRIMARY KEY,
+    title              TEXT NOT NULL DEFAULT '',
+    authors_json       TEXT NOT NULL DEFAULT '[]',
+    publication_year   INTEGER,
+    journal            TEXT NOT NULL DEFAULT '',
+    volume             TEXT NOT NULL DEFAULT '',
+    issue              TEXT NOT NULL DEFAULT '',
+    pages              TEXT NOT NULL DEFAULT '',
+    publisher          TEXT NOT NULL DEFAULT '',
+    doi                TEXT NOT NULL DEFAULT '',
+    summary            TEXT NOT NULL DEFAULT '',
+    file_path          TEXT UNIQUE,
+    file_hash          TEXT UNIQUE,
+    folder_id          INTEGER REFERENCES folders(folder_id) ON DELETE SET NULL,
+    metadata_verified  INTEGER NOT NULL DEFAULT 0,
+    date_added         TEXT NOT NULL,
+    date_modified      TEXT NOT NULL,
+    text_indexed       INTEGER NOT NULL DEFAULT 0,
+    citation_key       TEXT COLLATE NOCASE UNIQUE
+);
+INSERT INTO papers_new (
+    paper_id, title, authors_json, publication_year, journal, volume, issue, pages,
+    publisher, doi, summary, file_path, file_hash, folder_id, metadata_verified,
+    date_added, date_modified, text_indexed
+) SELECT
+    paper_id, title, authors_json, publication_year, journal, volume, issue, pages,
+    publisher, doi, summary, file_path, file_hash, folder_id, metadata_verified,
+    date_added, date_modified, text_indexed
+FROM papers;
+DROP TABLE papers;
+ALTER TABLE papers_new RENAME TO papers;
+CREATE INDEX index_papers_folder ON papers(folder_id);
+
+CREATE TABLE markdown_files (
+    paper_id      INTEGER PRIMARY KEY REFERENCES papers(paper_id) ON DELETE CASCADE,
+    file_path     TEXT NOT NULL DEFAULT '',
+    status        TEXT NOT NULL CHECK (status IN ('ready', 'needs_ocr', 'failed')),
+    content_hash  TEXT NOT NULL DEFAULT '',
+    page_count    INTEGER NOT NULL DEFAULT 0,
+    message       TEXT NOT NULL DEFAULT ''
+);
+"""
+
 # Applied in order; the key is the schema version each script upgrades from.
-_MIGRATIONS = {0: _SCHEMA_SQL, 1: _SCHEMA_V2_SQL, 2: _SCHEMA_V3_SQL}
+_MIGRATIONS = {0: _SCHEMA_SQL, 1: _SCHEMA_V2_SQL, 2: _SCHEMA_V3_SQL, 3: _SCHEMA_V4_SQL}
 _MINIMUM_TITLE_KEY_LENGTH = 20
 
 
@@ -164,6 +213,10 @@ class LibraryDatabaseError(Exception):
 
 class DuplicateNameError(LibraryDatabaseError):
     """A folder or tag with the requested name already exists."""
+
+
+class DuplicateCitationKeyError(LibraryDatabaseError):
+    """Another reference already has this citation key."""
 
 
 class DuplicatePaperError(LibraryDatabaseError):
@@ -229,6 +282,12 @@ class Paper:
     metadata_verified: bool
     date_added: str
     date_modified: str
+    citation_key: str = ""  # empty until one has been assigned
+
+    @property
+    def has_pdf(self) -> bool:
+        """False for a reference without a PDF; its ``file_path`` is empty."""
+        return bool(self.file_path)
 
 
 @dataclass(frozen=True)
@@ -261,6 +320,19 @@ class PageText:
     page_number: int
     text: str
     is_ocr: bool = False
+
+
+@dataclass(frozen=True)
+class MarkdownFile:
+    """The Markdown copy of a paper. ``content_hash`` is the file as ShodhKosha
+    wrote it, so a copy the user has edited since can be recognised."""
+
+    paper_id: int
+    file_path: str
+    status: str  # "ready", "needs_ocr" or "failed"
+    content_hash: str = ""
+    page_count: int = 0
+    message: str = ""
 
 
 @dataclass(frozen=True)
@@ -399,11 +471,49 @@ class LibraryDatabase:
                 "upgraded first. Open it once while nobody else is editing it."
             )
         # A library made by an older version is upgraded one step at a time.
+        if 0 < version < SCHEMA_VERSION:
+            self._back_up_before_upgrade(version)
+        self._connection.execute("PRAGMA foreign_keys = OFF")
         while version < SCHEMA_VERSION:
             self._connection.executescript(
-                f"BEGIN;\n{_MIGRATIONS[version]}\nPRAGMA user_version = {version + 1};\nCOMMIT;"
+                f"BEGIN IMMEDIATE;\n{_MIGRATIONS[version]}\nPRAGMA user_version = {version + 1};"
             )
+            if self._connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                self._connection.execute("ROLLBACK")
+                raise LibraryDatabaseError(
+                    "The library could not be upgraded because some of its records do not "
+                    "match. Nothing was changed."
+                )
+            self._connection.execute("COMMIT")
             version += 1
+        self._connection.execute("PRAGMA foreign_keys = ON")
+
+    def _back_up_before_upgrade(self, version: int) -> None:
+        """Keep a copy of the library in its old format; it is never pruned.
+
+        If the copy cannot be made the upgrade does not go ahead.
+        """
+        if self._library_directory is None:
+            return
+        directory = Path(self._library_directory) / "backups"
+        destination_path = directory / f"before-upgrade-from-version-{version}.sqlite3"
+        counter = 2
+        while destination_path.exists():
+            destination_path = (
+                directory / f"before-upgrade-from-version-{version}-{counter}.sqlite3"
+            )
+            counter += 1
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            destination = sqlite3.connect(destination_path)
+            try:
+                self._connection.backup(destination)
+            finally:
+                destination.close()
+        except (OSError, sqlite3.Error) as error:
+            raise LibraryDatabaseError(
+                f"The library must be upgraded, but it could not be backed up first: {error}"
+            ) from error
 
     @contextmanager
     def transaction(self) -> Iterator[None]:
@@ -730,8 +840,8 @@ class LibraryDatabase:
 
     def add_paper(
         self,
-        file_path: Union[str, Path],
-        file_hash: str,
+        file_path: Optional[Union[str, Path]],
+        file_hash: Optional[str],
         *,
         title: str = "",
         authors: Sequence[str] = (),
@@ -747,8 +857,11 @@ class LibraryDatabase:
         tag_names: Sequence[str] = (),
         metadata_verified: bool = False,
     ) -> Paper:
-        """Add a PDF to the library. Raises DuplicatePaperError if already present."""
-        existing = self.find_paper_by_hash(file_hash)
+        """Add a PDF to the library. Raises DuplicatePaperError if already present.
+
+        For a reference without a PDF, pass ``None`` for the file and its hash.
+        """
+        existing = self.find_paper_by_hash(file_hash) if file_hash else None
         if existing is not None:
             raise DuplicatePaperError(existing.paper_id)
 
@@ -773,8 +886,8 @@ class LibraryDatabase:
                     publisher,
                     doi,
                     summary,
-                    self._stored_file_path(file_path),
-                    file_hash,
+                    self._stored_file_path(file_path) if file_path else None,
+                    file_hash or None,
                     folder_id,
                     int(metadata_verified),
                     timestamp,
@@ -820,9 +933,11 @@ class LibraryDatabase:
         if match_expression:
             conditions.append(
                 "(p.paper_id IN (SELECT rowid FROM paper_search WHERE paper_search MATCH ?)"
-                " OR p.paper_id IN (SELECT paper_id FROM page_search WHERE page_search MATCH ?))"
+                " OR p.paper_id IN (SELECT paper_id FROM page_search WHERE page_search MATCH ?)"
+                " OR substr(p.citation_key, 1, length(?)) = ? COLLATE NOCASE)"
             )
-            parameters.extend([match_expression, match_expression])
+            key_text = paper_filter.search_text.strip()
+            parameters.extend([match_expression, match_expression, key_text, key_text])
         if paper_filter.unfiled_only:
             conditions.append("p.folder_id IS NULL")
         elif paper_filter.folder_id is not None:
@@ -915,6 +1030,31 @@ class LibraryDatabase:
             if cursor.rowcount == 0:
                 raise RecordNotFoundError(f"Paper {paper_id} does not exist.")
 
+    def set_citation_key(self, paper_id: int, key: str) -> None:
+        """Store a reference's citation key; an empty key removes it."""
+        with self.transaction():
+            if key:
+                taken = self._connection.execute(
+                    "SELECT 1 FROM papers WHERE citation_key = ? AND paper_id != ?",
+                    (key, paper_id),
+                ).fetchone()
+                if taken is not None:
+                    raise DuplicateCitationKeyError(
+                        f"Another reference already has the citation key \u201c{key}\u201d."
+                    )
+            cursor = self._connection.execute(
+                "UPDATE papers SET citation_key = ?, date_modified = ? WHERE paper_id = ?",
+                (key or None, _current_timestamp(), paper_id),
+            )
+            if cursor.rowcount == 0:
+                raise RecordNotFoundError(f"Paper {paper_id} does not exist.")
+
+    def list_citation_keys(self) -> list[str]:
+        rows = self._connection.execute(
+            "SELECT citation_key FROM papers WHERE citation_key IS NOT NULL"
+        ).fetchall()
+        return [row["citation_key"] for row in rows]
+
     def delete_paper(self, paper_id: int) -> None:
         """Remove a paper's record, tags and annotations. The PDF file is not touched."""
         with self.transaction():
@@ -969,14 +1109,15 @@ class LibraryDatabase:
                 publisher=row["publisher"],
                 doi=row["doi"],
                 summary=row["summary"],
-                file_path=self._resolved_file_path(row["file_path"]),
-                file_hash=row["file_hash"],
+                file_path=self._resolved_file_path(row["file_path"]) if row["file_path"] else "",
+                file_hash=row["file_hash"] or "",
                 folder_id=row["folder_id"],
                 folder_name=row["folder_name"],
                 tags=tags_by_paper.get(row["paper_id"], []),
                 metadata_verified=bool(row["metadata_verified"]),
                 date_added=row["date_added"],
                 date_modified=row["date_modified"],
+                citation_key=row["citation_key"] or "",
             )
             for row in rows
         ]
@@ -1071,7 +1212,8 @@ class LibraryDatabase:
 
     def list_unindexed_paper_ids(self) -> list[int]:
         rows = self._connection.execute(
-            "SELECT paper_id FROM papers WHERE text_indexed = 0 ORDER BY paper_id"
+            "SELECT paper_id FROM papers WHERE text_indexed = 0 AND file_path IS NOT NULL "
+            "ORDER BY paper_id"
         ).fetchall()
         return [row["paper_id"] for row in rows]
 
@@ -1219,7 +1361,9 @@ class LibraryDatabase:
         (libraries created before paths were stored relative)."""
         if self._library_directory is None:
             return
-        rows = self._connection.execute("SELECT paper_id, file_path FROM papers").fetchall()
+        rows = self._connection.execute(
+            "SELECT paper_id, file_path FROM papers WHERE file_path IS NOT NULL"
+        ).fetchall()
         updates = []
         for row in rows:
             stored = row["file_path"]

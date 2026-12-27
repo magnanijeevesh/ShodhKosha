@@ -50,6 +50,7 @@ from PyQt6.QtWidgets import (
 from shodhkosha.ai_analysis_worker import MODEL_SETTING_KEY, AiAnalysisQueue
 from shodhkosha.app_settings import AppSettings, AppSettingsStore, normalize_display_name
 from shodhkosha.bibtex_formatter import export_bibtex, format_bibtex_entry
+from shodhkosha.citation_keys import assign_citation_keys
 from shodhkosha.document_panels import AnnotationsPanel, PageHitsPanel
 from shodhkosha.doi_lookup import title_matches_text
 from shodhkosha.doi_lookup_worker import DoiLookupQueue
@@ -72,7 +73,8 @@ from shodhkosha.library_storage import (
     tidy_file_stem,
 )
 from shodhkosha.metadata_inspector_widget import MetadataInspectorWidget
-from shodhkosha.paper_analysis import DEFAULT_MODEL_NAME
+from shodhkosha.local_models import AUTOMATIC_MODEL, list_local_chat_models
+from shodhkosha.paper_analysis import create_local_client
 from shodhkosha.pdf_document_service import PdfDocumentError, PdfDocumentService
 from shodhkosha.pdf_viewer_widget import PdfViewerWidget
 from shodhkosha.study_cards_widget import StudyCardsWidget
@@ -200,7 +202,7 @@ class PaperTableModel(QAbstractTableModel):
 
         if role == Qt.ItemDataRole.DisplayRole:
             if column == self.TITLE_COLUMN:
-                return paper.title or Path(paper.file_path).stem
+                return paper.title or Path(paper.file_path).stem or "Untitled"
             if column == self.AUTHORS_COLUMN:
                 return _format_authors(paper.authors)
             if column == self.YEAR_COLUMN:
@@ -310,6 +312,11 @@ class MainWindow(QMainWindow):
         )
         self._import_folder_action.triggered.connect(
             lambda _checked=False: self._choose_folder_to_import()
+        )
+
+        self._new_reference_action = QAction("New Reference Without PDF\u2026", self)
+        self._new_reference_action.triggered.connect(
+            lambda _checked=False: self._create_reference()
         )
 
         self._tidy_names_action = QAction("Rename Files to Author_Year_Title", self)
@@ -442,6 +449,8 @@ class MainWindow(QMainWindow):
         tools_button.setText("Tools")
         tools_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         tools_menu = QMenu(tools_button)
+        tools_menu.addAction(self._new_reference_action)
+        tools_menu.addSeparator()
         tools_menu.addAction(self._analyze_selected_action)
         tools_menu.addAction(self._analyze_missing_action)
         tools_menu.addAction(self._choose_model_action)
@@ -998,6 +1007,7 @@ class MainWindow(QMainWindow):
         for action in (
             self._import_action,
             self._import_folder_action,
+            self._new_reference_action,
             self._new_folder_action,
             self._new_collection_action,
             self._tidy_names_action,
@@ -1354,6 +1364,13 @@ class MainWindow(QMainWindow):
             return
         if paper.paper_id == self._displayed_paper_id:
             return
+        if not paper.has_pdf:
+            self._viewer.close_document(
+                "This reference has no PDF.\n\nRight-click it and choose Attach PDF."
+            )
+            self._displayed_paper_id = paper.paper_id
+            self._update_document_panels()
+            return
         try:
             self._viewer.load_document(paper.file_path)
             self._displayed_paper_id = paper.paper_id
@@ -1491,18 +1508,30 @@ class MainWindow(QMainWindow):
             lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(paper.file_path).parent)))
         )
         remove_action.triggered.connect(lambda: self._remove_paper(paper))
+        if not paper.has_pdf:
+            open_action.setEnabled(False)
+            show_action.setEnabled(False)
+            analyze_action.setEnabled(False)
+            attach_action = QAction("Attach PDF\u2026", menu)
+            attach_action.setEnabled(not self._is_read_only)
+            attach_action.triggered.connect(lambda _checked=False: self._attach_pdf(paper))
+            menu.insertAction(open_action, attach_action)
         menu.exec(self._paper_table.viewport().mapToGlobal(position))
 
     def _remove_paper(self, paper: Paper) -> None:
         if self._refuse_if_read_only():
             return
-        title = paper.title or Path(paper.file_path).stem
+        title = paper.title or Path(paper.file_path).stem or "Untitled"
+        consequence = (
+            "This deletes the library's copy of the PDF, including its highlights "
+            "and notes. The file you originally imported is not affected."
+            if paper.has_pdf
+            else "Its details, tags and place in collections are deleted."
+        )
         answer = QMessageBox.question(
             self,
             APPLICATION_NAME,
-            f"Remove “{title}” from the library?\n\n"
-            "This deletes the library's copy of the PDF, including its highlights "
-            "and notes. The file you originally imported is not affected.",
+            f"Remove “{title}” from the library?\n\n{consequence}",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
             QMessageBox.StandardButton.Cancel,
         )
@@ -1526,6 +1555,51 @@ class MainWindow(QMainWindow):
         )
         if file_paths:
             self.import_files(file_paths)
+
+    def _create_reference(self) -> None:
+        """Add a reference that has no PDF; its details are filled in afterwards."""
+        if self._refuse_if_read_only():
+            return
+        title, accepted = QInputDialog.getText(self, "New Reference", "Title:")
+        title = " ".join(title.split())
+        if not accepted or not title:
+            return
+        similar_paper = self._database.find_similar_paper(title=title)
+        if similar_paper is not None:
+            self._show_status("A reference with that title is already in the library.")
+            return
+        paper = self._database.add_paper(None, None, title=title)
+        self._show_whole_library(paper.paper_id)
+        self._document_tabs.setCurrentIndex(_DETAILS_TAB)
+        self._show_status("Reference added. Fill in its details, or enter a DOI and look it up.")
+
+    def _attach_pdf(self, paper: Paper) -> None:
+        if self._refuse_if_read_only():
+            return
+        file_path, _selected_filter = QFileDialog.getOpenFileName(
+            self, "Attach PDF", "", "PDF files (*.pdf)"
+        )
+        if not file_path:
+            return
+        try:
+            self._storage.attach_pdf(paper, file_path, self._database)
+        except LibraryStorageError as error:
+            QMessageBox.warning(self, APPLICATION_NAME, str(error))
+            return
+        if self._displayed_paper_id == paper.paper_id:
+            self._displayed_paper_id = None  # so the viewer loads the new PDF
+        self._synchronize_file_locations()
+        self._refresh_paper_list(select_paper_id=paper.paper_id)
+        self._text_index_queue.enqueue([paper.paper_id])
+        self._show_status("PDF attached.")
+
+    def _show_whole_library(self, select_paper_id: int) -> None:
+        """Clear the filter and search so the given paper is visible and selected."""
+        self._active_filter = (_FILTER_ALL, None)
+        self._search_field.blockSignals(True)
+        self._search_field.clear()
+        self._search_field.blockSignals(False)
+        self._refresh_everything(select_paper_id=select_paper_id)
 
     def _choose_folder_to_import(self) -> None:
         folder_path = QFileDialog.getExistingDirectory(self, "Import Folder")
@@ -1577,12 +1651,7 @@ class MainWindow(QMainWindow):
         self._show_status(" \u00b7 ".join(parts), 10000)
 
         if tally.last_paper_id is not None:
-            # Show the whole library so the imported paper is visible and selected.
-            self._active_filter = (_FILTER_ALL, None)
-            self._search_field.blockSignals(True)
-            self._search_field.clear()
-            self._search_field.blockSignals(False)
-            self._refresh_everything(select_paper_id=tally.last_paper_id)
+            self._show_whole_library(tally.last_paper_id)
         if tally.failures:
             QMessageBox.warning(
                 self,
@@ -1645,7 +1714,7 @@ class MainWindow(QMainWindow):
         if paper.metadata_verified:
             return
         opening_text = " ".join(self._database.get_page_texts(paper_id, [0, 1]).values())
-        if not opening_text.strip():
+        if not opening_text.strip() and paper.has_pdf:
             reader = PdfDocumentService()
             try:
                 reader.open(paper.file_path)
@@ -1678,7 +1747,8 @@ class MainWindow(QMainWindow):
         }
         changes = {name: value for name, value in changes.items() if value}
         changes["metadata_verified"] = True
-        self._database.update_paper_metadata(paper_id, **changes)
+        updated_paper = self._database.update_paper_metadata(paper_id, **changes)
+        assign_citation_keys(self._database, [updated_paper])
         self._tidy_file_names(quiet=True)
         selected_paper = self._selected_paper()
         is_selected = selected_paper is not None and selected_paper.paper_id == paper_id
@@ -1820,9 +1890,13 @@ class MainWindow(QMainWindow):
             paper = self._database.get_paper(paper.paper_id)
         except RecordNotFoundError:
             return None
-        if not Path(paper.file_path).exists():
+        if not paper.has_pdf or not Path(paper.file_path).exists():
             QMessageBox.warning(
-                self, APPLICATION_NAME, "The PDF file for this reference could not be found."
+                self,
+                APPLICATION_NAME,
+                "The PDF file for this reference could not be found."
+                if paper.has_pdf
+                else "This reference has no PDF.",
             )
             return None
         return paper
@@ -1868,7 +1942,9 @@ class MainWindow(QMainWindow):
         if paper is None:
             self._show_status("Select a reference first.")
             return
+        [paper] = assign_citation_keys(self._database, [paper])
         QApplication.clipboard().setText(format_bibtex_entry(paper))
+        self._refresh_after_key_assignment()
         reminder = "" if paper.metadata_verified else " Its details are not marked as verified."
         self._show_status(f"BibTeX entry copied.{reminder}")
 
@@ -1886,6 +1962,8 @@ class MainWindow(QMainWindow):
         )
         if not file_path:
             return
+        papers = assign_citation_keys(self._database, papers)
+        self._refresh_after_key_assignment()
         try:
             Path(file_path).write_text(export_bibtex(papers), encoding="utf-8")
         except OSError as error:
@@ -1902,6 +1980,11 @@ class MainWindow(QMainWindow):
             f"{Path(file_path).name}.{reminder}",
             10000,
         )
+
+    def _refresh_after_key_assignment(self) -> None:
+        """Show newly fixed citation keys, without touching details being typed."""
+        self._refresh_paper_list(reload_inspector=False)
+        self._inspector.refresh_citation_key()
 
     # ---------------------------------------------------------------- AI filing
 
@@ -1928,17 +2011,30 @@ class MainWindow(QMainWindow):
         )
 
     def _choose_ai_model(self) -> None:
-        current_model = self._database.get_setting(MODEL_SETTING_KEY, DEFAULT_MODEL_NAME)
-        model_name, accepted = QInputDialog.getText(
+        try:
+            installed = list_local_chat_models(create_local_client(timeout_seconds=5))
+        except Exception:  # Ollama is not running, or not installed
+            self._show_status("Ollama is not running. Start Ollama to choose a model.")
+            return
+        if not installed:
+            self._show_status("No models are installed. Run in a terminal: ollama pull llama3.2")
+            return
+        automatic_label = "Automatic (use an installed model)"
+        labels = [automatic_label, *installed]
+        current_model = self._database.get_setting(MODEL_SETTING_KEY, AUTOMATIC_MODEL)
+        label, accepted = QInputDialog.getItem(
             self,
             "AI Model",
-            "Ollama model name (for example llama3.2 or qwen2.5:7b).\n"
-            "The model must already be installed with “ollama pull”.",
-            text=current_model,
+            "Model for summaries, filing and study cards:",
+            labels,
+            labels.index(current_model) if current_model in installed else 0,
+            False,
         )
-        if accepted and model_name.strip():
-            self._database.set_setting(MODEL_SETTING_KEY, model_name.strip())
-            self._show_status(f"AI model set to {model_name.strip()}.")
+        if accepted:
+            self._database.set_setting(
+                MODEL_SETTING_KEY, AUTOMATIC_MODEL if label == automatic_label else label
+            )
+            self._show_status(f"AI model: {label}.")
 
     def _on_paper_analyzed(self, paper_id: int) -> None:
         self._synchronize_file_locations()

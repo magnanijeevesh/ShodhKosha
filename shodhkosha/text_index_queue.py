@@ -92,6 +92,8 @@ class TextIndexQueue(QObject):
             paper_id = self._pending_paper_ids.popleft()
             try:
                 paper = self._database.get_paper(paper_id)
+                if not paper.has_pdf:
+                    continue
                 self._reader.open(paper.file_path)
             except (RecordNotFoundError, PdfDocumentError):
                 continue  # removed, or its file is missing; nothing to index
