@@ -1,6 +1,6 @@
 # ShodhKosha
 
-An offline academic reference manager for Windows.
+An offline academic reference manager for Mac and Windows.
 
 - **Import** PDFs by drag and drop, file or whole folder, with duplicate detection.
 - **Local AI** summarises, tags and files each paper into folders (Ollama).
@@ -18,7 +18,21 @@ An offline academic reference manager for Windows.
 Everything runs on your computer. The only internet use is the DOI lookup,
 which sends a paper's DOI to Crossref and can be switched off.
 
-**Full step-by-step instructions: [INSTALL.md](INSTALL.md)**
+## Install with one line
+
+Mac (Apple silicon, macOS 14.4 or newer), in Terminal:
+
+    curl -fsSL https://github.com/magnanijeevesh/ShodhKosha/releases/latest/download/install.sh | bash
+
+Windows, in PowerShell:
+
+    irm https://github.com/magnanijeevesh/ShodhKosha/releases/latest/download/install.ps1 | iex
+
+Then open ShodhKosha like any other application. Run the same line again to update.
+Everything it needs is included, also OCR for scanned PDFs; Python is not required.
+The AI (Ollama and its models) is optional and is not installed.
+
+To run it from the source code instead: **[INSTALL.md](INSTALL.md)**
 
 ## Setup (Windows)
 
