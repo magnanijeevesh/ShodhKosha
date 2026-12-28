@@ -262,6 +262,9 @@ class TextIndexQueue(QObject):
 
     def finish_background_work(self) -> None:
         """Call before the window closes."""
+        if self._paper_id is not None and (self._ocr_pages or self._ocr_process is not None):
+            # Its text is stored but its scanned pages are not read: start again next time.
+            self._database.mark_text_indexed(self._paper_id, False)
         self._pending_paper_ids.clear()
         self._ocr_pages.clear()
         self._timer.stop()

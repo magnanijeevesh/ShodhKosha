@@ -1,14 +1,25 @@
 """The packaged application uses its own Tesseract."""
 
+import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from shodhkosha.text_index_queue import find_tesseract, ocr_arguments  # noqa: E402
+import pymupdf  # noqa: E402
+from PyQt6.QtWidgets import QApplication  # noqa: E402
+
+from shodhkosha.library_database import LibraryDatabase  # noqa: E402
+from shodhkosha.text_index_queue import (  # noqa: E402
+    TextIndexQueue,
+    find_tesseract,
+    ocr_arguments,
+)
 
 
 class BundledOcrTests(unittest.TestCase):
@@ -32,6 +43,28 @@ class BundledOcrTests(unittest.TestCase):
 
     def test_installed_copy_uses_its_own_language_folder(self) -> None:
         self.assertNotIn("--tessdata-dir", ocr_arguments("/nowhere/bin/tesseract", "x.png"))
+
+    def test_scan_is_read_again_if_the_window_closes_during_ocr(self) -> None:
+        application = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as directory, LibraryDatabase(":memory:") as database:
+            pdf_path = Path(directory) / "scan.pdf"
+            document = pymupdf.open()
+            document.new_page()
+            document.save(pdf_path)
+            document.close()
+            paper = database.add_paper(str(pdf_path), "hash", title="Scan")
+            # Python itself stands in for Tesseract; what it does is not used.
+            with mock.patch(
+                "shodhkosha.text_index_queue.find_tesseract", return_value=sys.executable
+            ), mock.patch("shodhkosha.text_index_queue.QProcess.start"):
+                queue = TextIndexQueue(database)
+                queue.enqueue([paper.paper_id])
+                deadline = time.time() + 5
+                while queue._ocr_process is None and time.time() < deadline:
+                    application.processEvents()
+                self.assertEqual(database.list_unindexed_paper_ids(), [])
+                queue.finish_background_work()
+            self.assertEqual(database.list_unindexed_paper_ids(), [paper.paper_id])
 
 
 if __name__ == "__main__":
