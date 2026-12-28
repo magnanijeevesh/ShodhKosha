@@ -1,4 +1,4 @@
-"""Write a long, section-by-section scientific summary in Hinglish or English.
+"""Write a long, section-by-section scientific summary in the chosen language.
 
 The local model reads the whole paper once and is then asked for one section after
 another, which gives far more detail than a single request. A paper too long to
@@ -25,16 +25,17 @@ from shodhkosha.paper_analysis import (
     create_local_client,
     translate_client_error,
 )
+from shodhkosha.summary_languages import ENGLISH, HINGLISH, SUMMARY_LANGUAGES
 
 SUMMARY_CONTEXT_TOKENS = 32768
 MAXIMUM_PAPER_CHARACTERS = 60000  # read at once; leaves room for the summary itself
 PART_CHARACTERS = 24000
 MAXIMUM_PARTS = 12
+SECTION_TOKENS = 1400
+# Scripts such as Devanagari take about twice the tokens, so the paper gets less room.
+DENSE_PAPER_CHARACTERS = 40000
+DENSE_SECTION_TOKENS = 2400
 MINIMUM_TEXT_CHARACTERS = 500
-
-HINGLISH = "hinglish"
-ENGLISH = "english"
-LANGUAGES: dict[str, str] = {HINGLISH: "Hinglish", ENGLISH: "English"}  # key -> shown name
 
 # (heading, what the section must contain)
 SECTIONS: tuple[tuple[str, str], ...] = (
@@ -79,34 +80,37 @@ SECTIONS: tuple[tuple[str, str], ...] = (
     ),
 )
 
-_ENGLISH_HEADINGS = (
-    "At a glance",
-    "Background and research gap",
-    "Method: what was done and how",
-    "Results, with numbers",
-    "The science behind the results",
-    "Limitations and critical view",
-    "Key terms and takeaways",
-)
-_ENGLISH_SECTIONS = tuple(
-    (
-        heading,
-        content.replace("Authors ne khud bataya", "Stated by the authors").replace(
-            "Dhyan se dekhne layak", "Worth a closer look"
-        ),
-    )
-    for heading, (_hinglish_heading, content) in zip(_ENGLISH_HEADINGS, SECTIONS)
-)
 
 
 def sections_for(language: str) -> tuple[tuple[str, str], ...]:
-    return _ENGLISH_SECTIONS if language == ENGLISH else SECTIONS
+    if language == HINGLISH:
+        return SECTIONS
+    return tuple(
+        (
+            heading,
+            content.replace("Authors ne khud bataya", "Stated by the authors").replace(
+                "Dhyan se dekhne layak", "Worth a closer look"
+            ),
+        )
+        for heading, (_hinglish_heading, content) in zip(
+            SUMMARY_LANGUAGES[language].headings, SECTIONS
+        )
+    )
 
 
 _ENGLISH_PROMPT = (
     "You are a scientist who explains research papers to a graduate student in English.\n"
     "LANGUAGE: Write clear, precise scientific English in full sentences, even if the paper is in "
     "another language. Explain a specialised term when it first appears.\n"
+)
+_OTHER_LANGUAGE_PROMPT = (
+    "You are a scientist who explains research papers to a graduate student in {language}.\n"
+    "LANGUAGE: Write everything in clear, natural, precise {language}, also bold labels and "
+    "bullets, although the paper is in another language. Use the established {language} "
+    "scientific term; where there is none, keep the English term. At first use, add the English "
+    "term in brackets after a translated one. Names, symbols and units stay as in the paper. "
+    "Write numbers with the digits 0-9 and a decimal point, as in the paper, and page tags "
+    "exactly in the form [p. 4].\n"
 )
 _HINGLISH_PROMPT = (
     "You are a scientist who explains research papers to a graduate student in Hinglish.\n"
@@ -120,7 +124,7 @@ _HINGLISH_PROMPT = (
 _ACCURACY_PROMPT = (
     "ACCURACY:\n"
     "- Use only what the paper says. Copy numbers, units and symbols exactly. If something is not "
-    "in the paper, say \u201c{not_stated}\u201d instead of guessing.\n"
+    "in the paper, {not_stated} instead of guessing.\n"
     "- After each factual statement put its page as [p. 4], using the page labels in the text.\n"
     "- Keep the difference between what was measured, calculated and assumed.\n"
     "- Read table rows and columns carefully. Leave out a value if it is unclear which row or "
@@ -144,7 +148,7 @@ _REFERENCES_HEADING = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 _PAGE_TAG = re.compile(
-    r"[\[(]\s*(?:pp?\.?|pages?)\s*(\d+(?:\s*(?:,|;|and|aur|&|[-\u2013])\s*(?:pp?\.?\s*)?\d+)*)\s*[\])]",
+    r"[\[(\uff08\u3010\uff3b]\s*(?:pp?\.?|pages?)\s*(\d+(?:\s*(?:,|;|and|aur|&|[-\u2013])\s*(?:pp?\.?\s*)?\d+)*)\s*[\])\uff09\u3011\uff3d]",
     re.IGNORECASE,
 )
 _NUMBER = re.compile(r"(?<![\w.])\d+(?:[.,]\d+)*")
@@ -207,15 +211,20 @@ def _split_into_parts(pages: Sequence[tuple[int, str]]) -> list[list[tuple[int, 
 
 def _system_prompt(language: str) -> str:
     if language == ENGLISH:
-        return _ENGLISH_PROMPT + _ACCURACY_PROMPT.format(not_stated="the paper does not say")
-    return _HINGLISH_PROMPT + _ACCURACY_PROMPT.format(not_stated="paper mein nahi bataya gaya")
+        return _ENGLISH_PROMPT + _ACCURACY_PROMPT.format(not_stated="say that the paper does not state it")
+    if language != HINGLISH:
+        name = SUMMARY_LANGUAGES[language].english_name
+        return _OTHER_LANGUAGE_PROMPT.format(language=name) + _ACCURACY_PROMPT.format(
+            not_stated=f"say in {name} that the paper does not state it"
+        )
+    return _HINGLISH_PROMPT + _ACCURACY_PROMPT.format(not_stated="say \u201cpaper mein nahi bataya gaya\u201d")
 
 
 def _section_question(index: int, language: str) -> str:
     heading, content = sections_for(language)[index]
     language_reminder = (
-        "English" if language == ENGLISH
-        else "Hinglish (Hindi in Roman letters, technical terms in English)"
+        "Hinglish (Hindi in Roman letters, technical terms in English)" if language == HINGLISH
+        else SUMMARY_LANGUAGES[language].english_name
     )
     return (
         f"Write section {index + 1} of {len(SECTIONS)}: \u201c{heading}\u201d.\n"
@@ -239,6 +248,9 @@ def stream_deep_summary(
     if client is None:
         client = create_local_client()
     model_name = request.model_name
+    is_dense = SUMMARY_LANGUAGES[request.language].is_dense
+    paper_limit = DENSE_PAPER_CHARACTERS if is_dense else MAXIMUM_PAPER_CHARACTERS
+    section_tokens = DENSE_SECTION_TOKENS if is_dense else SECTION_TOKENS
 
     def ask(messages: list[dict[str, str]], maximum_tokens: int) -> Iterator[str]:
         for part in client.chat(
@@ -264,7 +276,7 @@ def stream_deep_summary(
             )
         paper_text = _label_pages(pages)
         kind = "PAPER"
-        if len(paper_text) > MAXIMUM_PAPER_CHARACTERS:
+        if len(paper_text) > paper_limit:
             kind = "NOTES ON THE WHOLE PAPER"
             parts = _split_into_parts(pages)
             notes = []
@@ -276,7 +288,7 @@ def stream_deep_summary(
                         ask([{"role": "user", "content": f"{question}\n\n{_label_pages(part)}"}], 900)
                     )
                 )
-            paper_text = "\n\n".join(notes)[:MAXIMUM_PAPER_CHARACTERS]
+            paper_text = "\n\n".join(notes)[:paper_limit]
 
         messages = [
             {"role": "system", "content": _system_prompt(request.language)},
@@ -292,7 +304,7 @@ def stream_deep_summary(
                 messages.append({"role": "user", "content": _section_question(index, request.language)})
             yield "text", f"## {heading}\n\n"
             pieces = []
-            for piece in ask(messages, 1400):
+            for piece in ask(messages, section_tokens):
                 pieces.append(piece)
                 yield "text", piece
             answer = "".join(pieces).strip()

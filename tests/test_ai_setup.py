@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from PyQt6.QtWidgets import QApplication, QMessageBox, QWidget  # noqa: E402
 
-from shodhkosha.ai_setup import stream_model_download  # noqa: E402
+from shodhkosha.ai_setup import check_model_name, stream_model_download  # noqa: E402
 from shodhkosha.paper_analysis import AiResponseError, AiUnavailableError  # noqa: E402
 
 MENU = "shodhkosha.ai_setup_menu"
@@ -81,10 +81,29 @@ class MenuTests(unittest.TestCase):
 
     def test_installed_model_is_ticked(self) -> None:
         self.menu.refresh_labels(["qwen3.5:9b"])
-        models = self._entries()["Download Qwen Model"].menu()
-        entries = self._entries(models)
+        makers = self._entries(self._entries()["Download AI Model"].menu())
+        entries = self._entries(makers["Qwen (Alibaba)"].menu())
         self.assertFalse(entries["\u2713 qwen3.5:9b is installed"].isEnabled())
         self.assertEqual(sum(action.isEnabled() for action in entries.values()), 3)
+
+    def test_model_names_are_checked(self) -> None:
+        self.assertEqual(check_model_name(" ollama pull gemma3:12b "), "gemma3:12b")
+        self.assertEqual(check_model_name("hf.co/some/Model-GGUF:Q4_K_M"), "hf.co/some/Model-GGUF:Q4_K_M")
+        for wrong in ("two words", "-x", "gpt-oss:120b-cloud", "nomic-embed-text", "a;b"):
+            with self.subTest(wrong), self.assertRaises(ValueError):
+                check_model_name(wrong)
+
+    def test_installed_models_can_be_updated(self) -> None:
+        downloaded, added = [], []
+        self.menu.model_downloaded.connect(downloaded.append)
+        self.menu.model_added.connect(added.append)
+        self.menu.refresh_labels(["mine:7b"])
+        with mock.patch(f"{MENU}.stream_model_download", lambda _name: iter(())):
+            self._entries(self._entries()["Update Installed Model"].menu())["mine:7b"].trigger()
+            deadline = time.time() + 5
+            while not downloaded and time.time() < deadline:
+                self.application.processEvents()
+        self.assertEqual((downloaded, added), (["mine:7b"], []))
 
     def test_download_reports_when_done_and_can_be_stopped(self) -> None:
         done = []

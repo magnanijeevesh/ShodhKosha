@@ -13,7 +13,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from PyQt6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 
 from shodhkosha.deep_summary import (  # noqa: E402
-    ENGLISH,
     MAXIMUM_PAPER_CHARACTERS,
     SECTIONS,
     DeepSummaryRequest,
@@ -25,6 +24,7 @@ from shodhkosha.deep_summary import (  # noqa: E402
 )
 from shodhkosha.library_database import LibraryDatabase  # noqa: E402
 from shodhkosha.paper_analysis import AiResponseError  # noqa: E402
+from shodhkosha.summary_languages import ENGLISH, SUMMARY_LANGUAGES  # noqa: E402
 
 PAGE = "Gold absorbs light at 532 nm and heats up. " * 20
 
@@ -64,6 +64,19 @@ class DeepSummaryTests(unittest.TestCase):
             self.assertNotIn(hinglish, sent)
         self.assertEqual(len(client.calls), len(SECTIONS))
 
+    def test_every_language_has_its_headings_and_is_asked_for(self) -> None:
+        for key, language in SUMMARY_LANGUAGES.items():
+            with self.subTest(key):
+                client = FakeClient()
+                request = DeepSummaryRequest("Gold", {0: PAGE}, language=key)
+                pieces = list(stream_deep_summary(request, client))
+                text = "".join(piece for kind, piece in pieces if kind == "text")
+                self.assertEqual(len(set(language.headings)), len(SECTIONS))
+                for heading in language.headings:
+                    self.assertIn(f"## {heading}\n", text)
+                self.assertIn(language.english_name, client.calls[0][0]["content"])
+                self.assertIn(language.english_name, client.calls[-1][-1]["content"])
+
     def test_long_paper_is_read_in_parts_to_the_last_page(self) -> None:
         client = FakeClient()
         page = "word " * 2500
@@ -96,6 +109,7 @@ class DeepSummaryTests(unittest.TestCase):
     def test_page_tags_are_checked_and_linked(self) -> None:
         text = tidy_summary("A [p. 2], b (pages 1, 9) c [p. 3\u20134] d [p. 12].", 5)
         self.assertEqual(text, "A [p. 2], b [p. 1] c [p. 3\u20134] d .")
+        self.assertEqual(tidy_summary("\u91d1\u3010p. 2\u3011\uff08p. 3\uff09", 5), "\u91d1[p. 2][p. 3]")
         self.assertEqual(tidy_summary(r"$\hat{m}_t \leftarrow m_{t-1}$", 5), "m\u0302\u209c \u2190 m\u209c\u208b\u2081")
         self.assertEqual(tidy_summary(r"$v_{t}^\hat + x^{\bar}$", 5), "v\u0302\u209c + x\u0304")
         self.assertEqual(link_pages("[p. 1, 2]", 7), "(p. [1](cite:7/0), [2](cite:7/1))")

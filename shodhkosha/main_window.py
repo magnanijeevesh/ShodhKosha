@@ -630,6 +630,7 @@ class MainWindow(QMainWindow):
         self._ai_setup_menu.model_downloaded.connect(
             lambda _name: self._chat_panel.refresh_models()
         )
+        self._ai_setup_menu.model_added.connect(self._offer_new_model)
         tools_menu.addMenu(self._ai_setup_menu)
         tools_menu.addSeparator()
         tools_menu.addAction(self._convert_all_action)
@@ -2873,6 +2874,19 @@ class MainWindow(QMainWindow):
         self._queue_for_analysis(
             [paper.paper_id for paper in self._database.search_papers() if not paper.summary]
         )
+
+    def _offer_new_model(self, model_name: str) -> None:
+        if self._database.read_only:
+            return
+        answer = QMessageBox.question(
+            self,
+            "AI Model",
+            f"{model_name} is ready.\n\nUse it for summaries and filing from now on? You can change "
+            "this under Tools > Choose AI Model. The Chat tab has its own choice.",
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self._database.set_setting(MODEL_SETTING_KEY, model_name)
+            self._show_status(f"AI model: {model_name}.")
 
     def _choose_ai_model(self) -> None:
         try:

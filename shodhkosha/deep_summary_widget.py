@@ -1,4 +1,4 @@
-"""Panel that writes and shows the long summary of the open paper, in Hinglish or English."""
+"""Panel that writes and shows the long summary of the open paper, in the chosen language."""
 
 from __future__ import annotations
 
@@ -23,8 +23,6 @@ from PyQt6.QtWidgets import (
 from shodhkosha.ai_analysis_worker import MODEL_SETTING_KEY
 from shodhkosha.chat_widget import ChatWorker, ConversationView
 from shodhkosha.deep_summary import (
-    HINGLISH,
-    LANGUAGES,
     DeepSummaryRequest,
     link_pages,
     numbers_not_in_paper,
@@ -34,6 +32,7 @@ from shodhkosha.deep_summary import (
 from shodhkosha.library_database import LibraryDatabase, Paper, RecordNotFoundError
 from shodhkosha.library_storage import sanitize_file_name
 from shodhkosha.local_models import AUTOMATIC_MODEL
+from shodhkosha.summary_languages import HINGLISH, SUMMARY_LANGUAGES
 
 _EMPTY_TEXT = (
     "The local AI can read the whole paper and write a long, detailed summary in {language}: "
@@ -63,7 +62,7 @@ class DeepSummaryWidget(QWidget):
         self._page_text_provider = page_text_provider
         self._paper: Optional[Paper] = None
         self._worker: Optional[ChatWorker] = None
-        self._language = language if language in LANGUAGES else HINGLISH
+        self._language = language if language in SUMMARY_LANGUAGES else HINGLISH
         self._writing_paper_id: Optional[int] = None
         self._writing_language = self._language
         self._writing_pages: Mapping[int, str] = {}
@@ -77,9 +76,10 @@ class DeepSummaryWidget(QWidget):
 
     def _build_interface(self) -> None:
         self._language_field = QComboBox(self)
-        self._language_field.setToolTip("Language of the summary. Each paper can have both.")
-        for key, name in LANGUAGES.items():
-            self._language_field.addItem(name, key)
+        self._language_field.setToolTip("Language of the summary. A paper can have one in each language.")
+        for key, language in SUMMARY_LANGUAGES.items():
+            self._language_field.addItem(language.name, key)
+        self._language_field.setMaxVisibleItems(len(SUMMARY_LANGUAGES))
         self._language_field.setCurrentIndex(self._language_field.findData(self._language))
         self._language_field.currentIndexChanged.connect(self._on_language_chosen)
         self._write_button = QPushButton(self)
@@ -173,7 +173,7 @@ class DeepSummaryWidget(QWidget):
         text = self._written if is_partial else self._stored_text()
         if not text:
             hint = (
-                _EMPTY_TEXT.format(language=LANGUAGES[self._language])
+                _EMPTY_TEXT.format(language=SUMMARY_LANGUAGES[self._language].name)
                 if self._paper is not None
                 else "Select a reference first."
             )
@@ -213,7 +213,7 @@ class DeepSummaryWidget(QWidget):
             answer = QMessageBox.question(
                 self,
                 "Write Again",
-                f"Write a new {LANGUAGES[self._language]} summary? It replaces the present one once "
+                f"Write a new {SUMMARY_LANGUAGES[self._language].name} summary? It replaces the present one once "
                 "it is complete.",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
                 QMessageBox.StandardButton.Cancel,
@@ -307,7 +307,9 @@ class DeepSummaryWidget(QWidget):
         self.status_message.emit("Summary copied.")
 
     def _save_as(self) -> None:
-        name = sanitize_file_name(f"{self._paper.title} - {LANGUAGES[self._language]} summary", "summary")
+        name = sanitize_file_name(
+            f"{self._paper.title} - {self._language.capitalize()} summary", "summary"
+        )
         name += ".md"
         file_path, _selected_filter = QFileDialog.getSaveFileName(
             self, "Save Summary", name, "Markdown files (*.md)"

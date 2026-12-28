@@ -20,15 +20,16 @@ def is_cloud_model(model_name: str) -> bool:
     return tag == "cloud" or tag.endswith("-cloud")
 
 
+def is_embedding_model(model_name: str) -> bool:
+    return any(part in model_name.casefold() for part in _EMBEDDING_NAME_PARTS)
+
+
 def list_local_chat_models(client: Any) -> list[str]:
     """Installed models that can chat and run on this computer, by name."""
     names = []
     for model in client.list()["models"]:
         name = str(model["model"] or "")
-        folded = name.casefold()
-        if not name or is_cloud_model(name):
-            continue
-        if any(part in folded for part in _EMBEDDING_NAME_PARTS):
+        if not name or is_cloud_model(name) or is_embedding_model(name):
             continue
         names.append(name)
     return sorted(names, key=str.casefold)

@@ -104,7 +104,8 @@ It is not signed with a paid Apple or Microsoft certificate, so the system warns
   **More info > Run anyway**.
 
 The AI is optional. **Tools > AI Setup (Optional)** opens the download pages of Ollama
-and Hermes and downloads a Qwen model with a progress bar. Everything else, also OCR for
+and Hermes and downloads AI models (Qwen, Gemma, Llama, Mistral, DeepSeek, Phi or
+any other by name) with a progress bar. Everything else, also OCR for
 scanned PDFs, is included and works without them.
 
 ## Where your library is kept

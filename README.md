@@ -16,7 +16,7 @@ An offline academic reference manager for Windows.
 - **Chat** with a paper, a collection or the whole library. Answers come from a
   local Ollama model, or from Hermes Agent limited to your library, and link to
   the pages they cite.
-- **Long summary in Hinglish or English**: a section-by-section scientific summary of a
+- **Long summary in 20 languages** (Hinglish, English, Hindi, Spanish and more): a section-by-section scientific summary of a
   paper, written by the local AI, with links to the pages.
 - **Cite**: copy `\cite{key}` or drag references into your editor, formatted
   citations in seven styles (APA, IEEE, Nature, ACS, Vancouver, MLA, Chicago), and
@@ -48,7 +48,7 @@ Windows, in PowerShell:
 
 Then open ShodhKosha like any other application. Run the same line again to update.
 Everything it needs is included, also OCR for scanned PDFs; Python is not required.
-The AI (Ollama, Qwen, Hermes) is not installed: it is optional, set it up later under **Tools > AI Setup (Optional)**.
+The AI (Ollama, its models, Hermes) is not installed: it is optional, set it up later under **Tools > AI Setup (Optional)**.
 
 To run it from the source code instead: **[INSTALL.md](INSTALL.md)**
 
@@ -180,14 +180,15 @@ details and marks every page with `<!-- page N -->`. A file you edit is yours:
 ShodhKosha no longer updates, renames or deletes it unless you convert it again.
 Equations often come out rough, and scanned PDFs need Tesseract first.
 
-## Long summary (Hinglish or English)
+## Long summary
 
-Open a paper, choose **Hinglish** or **English** in the **Summary** tab and press
-**Write Summary**. A paper can have both; switching does not delete the other. The
+Open a paper, choose a language in the **Summary** tab and press
+**Write Summary**. A paper can have one in each language. Small models are
+weaker in some languages, so check the result. The
 local AI reads the whole paper and writes seven sections: overview, background
 and research gap, method, results with numbers, the science behind them,
 limitations, key terms and takeaways. A 15-page paper took about four minutes on
-an M1 Pro with a 9B model; larger models write better Hinglish and make fewer
+an M1 Pro with a 9B model; larger models write better and make fewer
 mistakes. Each fact links to its page, and numbers that do not occur in the paper
 are listed at the top. Check anything important against the paper.
 
@@ -241,8 +242,9 @@ terminal, files or web. It is not available in the Windows .exe build.
 | `text_index_queue.py` | Background full-text indexing and OCR of scans |
 | `document_panels.py` | Highlights and search-hit lists |
 | `annotation_export.py` | Highlights and notes as Markdown |
-| `deep_summary.py`, `deep_summary_widget.py` | Long summary of a paper, in Hinglish or English |
-| `ai_setup.py`, `ai_setup_menu.py` | Optional Ollama, Qwen and Hermes setup menu |
+| `deep_summary.py`, `deep_summary_widget.py` | Long summary of a paper |
+| `summary_languages.py` | Languages and section headings of the long summary |
+| `ai_setup.py`, `ai_setup_menu.py` | Optional setup: Ollama, AI models by maker or name, updates, Hermes |
 | `run_shodhkosha.py` (top folder) | Entry point of the packaged application |
 | `packaging/` (top folder) | Builds the downloadable Mac and Windows application |
 

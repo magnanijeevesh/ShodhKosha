@@ -1,4 +1,4 @@
-"""Tools > AI Setup (Optional): get Ollama, a Qwen model or Hermes."""
+"""Tools > AI Setup (Optional): get Ollama, AI models or Hermes."""
 
 from __future__ import annotations
 
@@ -7,12 +7,14 @@ from typing import Optional
 
 from PyQt6.QtCore import Qt, QUrl, pyqtSignal
 from PyQt6.QtGui import QDesktopServices
-from PyQt6.QtWidgets import QMenu, QMessageBox, QProgressDialog, QWidget
+from PyQt6.QtWidgets import QInputDialog, QMenu, QMessageBox, QProgressDialog, QWidget
 
 from shodhkosha.ai_setup import (
     HERMES_DOWNLOAD_URL,
+    MODEL_FAMILIES,
+    MODEL_LIBRARY_URL,
     OLLAMA_DOWNLOAD_URL,
-    QWEN_MODELS,
+    check_model_name,
     find_ollama_application,
     is_ollama_installed,
     stream_model_download,
@@ -24,7 +26,8 @@ from shodhkosha.paper_analysis import create_local_client
 
 
 class AiSetupMenu(QMenu):
-    model_downloaded = pyqtSignal(str)
+    model_downloaded = pyqtSignal(str)  # new or updated
+    model_added = pyqtSignal(str)  # new
     status_message = pyqtSignal(str)
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
@@ -59,15 +62,39 @@ class AiSetupMenu(QMenu):
         else:
             self.addAction("Install Ollama\u2026", self._install_ollama)
 
-        models_menu = QMenu("Download Qwen Model", self)
-        for name, description in QWEN_MODELS:
-            is_installed = name in (installed_models or ())
-            action = models_menu.addAction(
-                f"\u2713 {name} is installed" if is_installed else f"{name}  \u2013  {description}"
-            )
-            action.setEnabled(not is_installed and self._worker is None)
-            action.triggered.connect(lambda _checked=False, name=name: self.download_model(name))
+        installed = installed_models or []
+        models_menu = QMenu("Download AI Model", self)
+        for maker, models in MODEL_FAMILIES.items():
+            maker_menu = QMenu(maker, models_menu)
+            for name, description in models:
+                is_installed = name in installed
+                action = maker_menu.addAction(
+                    f"\u2713 {name} is installed" if is_installed else f"{name}  \u2013  {description}"
+                )
+                action.setEnabled(not is_installed and self._worker is None)
+                action.triggered.connect(
+                    lambda _checked=False, name=name: self.download_model(name)
+                )
+            models_menu.addMenu(maker_menu)
+        models_menu.addSeparator()
+        models_menu.addAction("Other Model by Name\u2026", self._ask_for_model).setEnabled(
+            self._worker is None
+        )
+        models_menu.addAction(
+            "See All Models on ollama.com",
+            lambda: QDesktopServices.openUrl(QUrl(MODEL_LIBRARY_URL)),
+        )
         self.addMenu(models_menu)
+
+        if installed:
+            update_menu = QMenu("Update Installed Model", self)
+            for name in installed:
+                action = update_menu.addAction(name)
+                action.setEnabled(self._worker is None)
+                action.triggered.connect(
+                    lambda _checked=False, name=name: self.download_model(name, is_update=True)
+                )
+            self.addMenu(update_menu)
 
         if sys.platform == "win32" and getattr(sys, "frozen", False):
             self.addAction("Hermes is not available in the Windows application").setEnabled(False)
@@ -89,7 +116,7 @@ class AiSetupMenu(QMenu):
             "Install Ollama",
             "Ollama runs the AI on this computer. ShodhKosha uses it for tags, summaries and chat.\n\n"
             "Open its download page? Install it from there, start it once, then come back to "
-            "this menu to download a Qwen model.",
+            "this menu to download an AI model.",
             OLLAMA_DOWNLOAD_URL,
         )
 
@@ -113,13 +140,27 @@ class AiSetupMenu(QMenu):
 
     # ------------------------------------------------------------------- models
 
-    def download_model(self, model_name: str) -> None:
+    def _ask_for_model(self) -> None:
+        text, accepted = QInputDialog.getText(
+            self._window, "Other Model",
+            "Name of the model, as shown on ollama.com/library (for example gemma3:12b):",
+        )
+        if not accepted or not text.strip():
+            return
+        try:
+            name = check_model_name(text)
+        except ValueError as error:
+            QMessageBox.information(self._window, "Other Model", str(error))
+            return
+        self.download_model(name)
+
+    def download_model(self, model_name: str, is_update: bool = False) -> None:
         if self._worker is not None:
             return
         progress = QProgressDialog(
-            f"Downloading {model_name}. You can keep working meanwhile.", "Stop", 0, 100, self._window
+            f"{'Updating' if is_update else 'Downloading'} {model_name}. You can keep working meanwhile.", "Stop", 0, 100, self._window
         )
-        progress.setWindowTitle("Download Qwen Model")
+        progress.setWindowTitle("AI Model")
         progress.setWindowModality(Qt.WindowModality.NonModal)
         progress.setMinimumDuration(0)
         progress.setAutoClose(False)
@@ -128,7 +169,7 @@ class AiSetupMenu(QMenu):
         progress.canceled.connect(self._stop_download)
         worker = ChatWorker(lambda: stream_model_download(model_name), parent=self)
         worker.status_changed.connect(self._on_progress)
-        worker.answer_finished.connect(lambda: self._on_downloaded(model_name))
+        worker.answer_finished.connect(lambda: self._on_downloaded(model_name, is_update))
         worker.answer_failed.connect(self._on_failed)
         worker.finished.connect(worker.deleteLater)
         self._progress, self._worker = progress, worker
@@ -138,14 +179,18 @@ class AiSetupMenu(QMenu):
         if self._progress is not None and text.endswith("%"):
             self._progress.setValue(int(text[:-1]))
 
-    def _on_downloaded(self, model_name: str) -> None:
+    def _on_downloaded(self, model_name: str, is_update: bool) -> None:
         self._release()
-        self.status_message.emit(f"{model_name} is ready to use.")
+        self.status_message.emit(
+            f"{model_name} is up to date." if is_update else f"{model_name} is ready to use."
+        )
         self.model_downloaded.emit(model_name)
+        if not is_update:
+            self.model_added.emit(model_name)
 
     def _on_failed(self, message: str) -> None:
         self._release()
-        QMessageBox.warning(self._window, "Download Qwen Model", message)
+        QMessageBox.warning(self._window, "AI Model", message)
 
     def _stop_download(self) -> None:
         if self._worker is None:
