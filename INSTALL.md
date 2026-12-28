@@ -1,5 +1,9 @@
 # Installing ShodhKosha on Windows
 
+**Most people do not need this guide.** To install the finished application with one
+line, see [README.md](README.md#install-with-one-line). The steps below run ShodhKosha
+from its source code.
+
 This guide takes a Windows 10 or 11 PC from nothing to a working ShodhKosha.
 Allow about 20 minutes, most of it downloads.
 

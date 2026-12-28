@@ -1,6 +1,28 @@
 # ShodhKosha
 
-An offline academic reference manager for Mac and Windows.
+An offline academic reference manager for Mac and Windows: collect papers, read
+and annotate them, cite them, and ask questions about them with a local AI.
+
+## Install with one line
+
+**Mac** (Apple silicon, macOS 14.4 or newer), in Terminal:
+
+```
+curl -fsSL https://github.com/magnanijeevesh/ShodhKosha/releases/latest/download/install.sh | bash
+```
+
+**Windows** (64-bit), in PowerShell:
+
+```
+irm https://github.com/magnanijeevesh/ShodhKosha/releases/latest/download/install.ps1 | iex
+```
+
+Then open ShodhKosha like any other application. Run the same line again to update;
+your library is not touched. Everything it needs is included, also OCR for scanned
+PDFs. The AI is optional, see [below](#optional-ai). You can also download the
+application from the [releases page](https://github.com/magnanijeevesh/ShodhKosha/releases/latest).
+
+## What it does
 
 - **Import** PDFs by drag and drop, file or whole folder, with duplicate detection.
 - **Import .bib and RIS files** from JabRef, Zotero or a publisher, with the PDFs
@@ -16,8 +38,9 @@ An offline academic reference manager for Mac and Windows.
 - **Chat** with a paper, a collection or the whole library. Answers come from a
   local Ollama model, or from Hermes Agent limited to your library, and link to
   the pages they cite.
-- **Long summary in 20 languages** (Hinglish, English, Hindi, Spanish and more): a section-by-section scientific summary of a
-  paper, written by the local AI, with links to the pages.
+- **Long summary in 20 languages** (English, Hinglish, Hindi, Spanish and more): a
+  section-by-section scientific summary of a paper, written by the local AI, with
+  links to the pages.
 - **Cite**: copy `\cite{key}` or drag references into your editor, formatted
   citations in seven styles (APA, IEEE, Nature, ACS, Vancouver, MLA, Chicago), and
   BibTeX with citation keys that stay the same once given.
@@ -33,56 +56,28 @@ An offline academic reference manager for Mac and Windows.
 Your papers, notes and questions stay on your computer. The internet is used only
 to look up a paper's details from its DOI, arXiv number, PMID or ISBN (automatic
 for new papers, can be switched off), for the searches you make under Find Papers
-Online, and by Hermes Agent (optional), which downloads its own components and
-checks for its updates.
+Online, to download AI models you choose, and by Hermes Agent (optional), which
+downloads its own components and checks for its updates.
 
-## Install with one line
+## Optional AI
 
-Mac (Apple silicon, macOS 14.4 or newer), in Terminal:
+Everything else works without it. To use tags, summaries and chat, open
+**Tools > AI Setup (Optional)**:
 
-    curl -fsSL https://github.com/magnanijeevesh/ShodhKosha/releases/latest/download/install.sh | bash
+1. **Install Ollama**, the free program that runs AI models on your computer.
+2. **Download AI Model**: Qwen, Gemma, Llama, Mistral, DeepSeek or Phi, each with its
+   size and the memory it needs, or any other Ollama chat model by name. Models that
+   run in the cloud are refused, so your papers stay on your computer.
+3. **Install Hermes** if you want it: an assistant that searches your library in
+   several steps.
 
-Windows, in PowerShell:
-
-    irm https://github.com/magnanijeevesh/ShodhKosha/releases/latest/download/install.ps1 | iex
-
-Then open ShodhKosha like any other application. Run the same line again to update.
-Everything it needs is included, also OCR for scanned PDFs; Python is not required.
-The AI (Ollama, its models, Hermes) is not installed: it is optional, set it up later under **Tools > AI Setup (Optional)**.
-
-To run it from the source code instead: **[INSTALL.md](INSTALL.md)**
-
-## Setup from the source code (Windows)
-
-    python -m venv .venv
-    .venv\Scripts\Activate.ps1
-    pip install -r requirements.txt
-
-For AI filing and chat, install Ollama from https://ollama.com and run once:
-
-    ollama pull llama3.2
-
-Any other installed chat model works too: ShodhKosha uses `llama3.2` if it is
-there and otherwise another local model. Choose one yourself under
-**Tools > Choose AI Model** and in the Chat tab.
-
-For scanned PDFs, install Tesseract OCR (optional). ShodhKosha finds it in
-`C:\Program Files\Tesseract-OCR` or on the PATH:
-
-    winget install UB-Mannheim.TesseractOCR
-
-## Run
-
-    python -m shodhkosha
-
-## Test
-
-    python -m unittest discover tests -v
+Choose the model for summaries and filing under **Tools > Choose AI Model**; the Chat
+tab has its own choice. **Update Installed Model** gets the newest version of a model.
 
 ## Where things are kept
 
-The library folder is chosen on first run (default `C:\Users\<you>\ShodhKosha Library`)
-and can be changed with **Library > Choose Library Folder**:
+The library folder is chosen on first run (default: `ShodhKosha Library` in your
+home folder) and can be changed with **Library > Choose Library Folder**:
 
     <library folder>\
         library.sqlite3     the database
@@ -123,7 +118,7 @@ by accident; it is not a security boundary.
 
 Right-click **Collections** in the sidebar to make one (and subcollections
 inside it). Add references by dragging them onto a collection, or right-click
-a reference > **Add to Collection**; select several with Ctrl or Shift first.
+a reference > **Add to Collection**; select several with Ctrl (Cmd on a Mac) or Shift first.
 A reference can be in any number of collections. Right-click a collection >
 **Export to BibTeX** saves exactly its references as a `.bib` file to upload
 to Overleaf.
@@ -141,7 +136,7 @@ for example "to read, high priority, since 2022". It always holds whatever match
 ## Citing in a manuscript
 
 - **LaTeX and Markdown editors:** drag references from the list into the editor, or
-  use **Cite > Copy \cite** (Ctrl+Shift+K). Choose `\citep`, `\autocite`, `[@key]`
+  use **Cite > Copy \cite** (Ctrl+Shift+K, on a Mac Cmd+Shift+K). Choose `\citep`, `\autocite`, `[@key]`
   and others under **Cite > Citation Command**.
 - **A .bib file that follows a collection:** right-click the collection > **Keep a
   .bib File Up to Date** and save it next to your `.tex` file. It is rewritten
@@ -178,19 +173,19 @@ New PDFs are converted in the background. For papers already in the library use
 **Tools > Convert All PDFs to Markdown**. Each file starts with the paper's
 details and marks every page with `<!-- page N -->`. A file you edit is yours:
 ShodhKosha no longer updates, renames or deletes it unless you convert it again.
-Equations often come out rough, and scanned PDFs need Tesseract first.
+Equations often come out rough.
 
 ## Long summary
 
 Open a paper, choose a language in the **Summary** tab and press
-**Write Summary**. A paper can have one in each language. Small models are
-weaker in some languages, so check the result. The
-local AI reads the whole paper and writes seven sections: overview, background
-and research gap, method, results with numbers, the science behind them,
-limitations, key terms and takeaways. A 15-page paper took about four minutes on
-an M1 Pro with a 9B model; larger models write better and make fewer
-mistakes. Each fact links to its page, and numbers that do not occur in the paper
-are listed at the top. Check anything important against the paper.
+**Write Summary**. A paper can have one in each language. The local AI reads the
+whole paper and writes seven sections: overview, background and research gap,
+method, results with numbers, the science behind them, limitations, key terms and
+takeaways. A 15-page paper took about four minutes on an M1 Pro with a 9B model.
+
+Each fact links to its page, and numbers that do not occur in the paper are listed
+at the top. Check anything important against the paper: larger models make fewer
+mistakes, and small ones are weaker in some languages.
 
 (This replaced the study cards. Cards made earlier stay in the library file but
 are no longer shown.)
@@ -207,6 +202,25 @@ of its own (about 750 MB, set up with your first question) and does not touch yo
 normal Hermes. It is offered three read-only library tools, and every request it
 makes to the model passes through ShodhKosha, which refuses any other tool: no
 terminal, files or web. It is not available in the Windows .exe build.
+
+## Future plans
+
+Journal abbreviations, more citation styles, citations in Word, a browser button and
+more: see [ROADMAP.md](ROADMAP.md).
+
+## Run from the source code
+
+You need Python 3.12 or newer. On a Mac:
+
+    git clone https://github.com/magnanijeevesh/ShodhKosha.git
+    cd ShodhKosha
+    python3 -m venv .venv
+    .venv/bin/python -m pip install -r requirements.txt
+    .venv/bin/python -m shodhkosha
+
+On Windows follow **[INSTALL.md](INSTALL.md)**, which also explains how to build the
+application. From the source code, scanned PDFs need Tesseract OCR installed
+separately. Run the tests with `python -m unittest discover tests`.
 
 ## Code layout
 
