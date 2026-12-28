@@ -11,6 +11,7 @@ small, useful steps first.
 | 4 | Full-text PDF finder | Medium |
 | 5 | More search sources | Medium |
 | 6 | Many citation styles, and citations in Word | Large |
+| 7 | Browser button | Large |
 
 ## 1. Journal abbreviations
 
@@ -52,7 +53,15 @@ the user must agree to that first. No way around paywalls.
   between a Word add-in and a simpler way: write keys such as `[@smith2024]` in the
   document and let ShodhKosha make a finished copy.
 
+## 7. Browser button
+
+An extension for Chrome, Edge, Firefox and perhaps Safari: one click on a paper's
+page saves the reference, and its PDF if the user may open it. Start with pages
+that state their DOI or citation details, which most journals do. The extension
+talks only to ShodhKosha on the same computer, which must accept requests from
+the extension alone, not from any web page. Until then: paste the DOI.
+
 ## Not decided
 
-Browser extension, SQL database sharing, Git integration, command-line tool,
+SQL database sharing, Git integration, command-line tool,
 customisable keyboard shortcuts.
