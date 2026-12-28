@@ -13,6 +13,7 @@ small, useful steps first.
 | 6 | Many citation styles, and citations in Word | Large |
 | 7 | Browser button | Large |
 | 8 | Overleaf connection | Medium |
+| 9 | Retraction warnings | Small |
 
 ## 1. Journal abbreviations
 
@@ -76,6 +77,15 @@ what works without a paid Overleaf plan:
 
 Anyone who has the link can read the list of references, so ask before putting a
 file online, and never include notes, tags or file locations in it.
+
+## 9. Retraction warnings
+
+Mark references that have been retracted, corrected or given an expression of
+concern, and warn before one is cited or exported. Use the Retraction Watch data
+that Crossref publishes, matched by DOI or PubMed number. Prefer downloading the
+list and checking on this computer, so that the library's contents are not sent
+anywhere. Check now and then, link to the notice, and let the user dismiss a
+warning. No warning does not prove that a paper is sound.
 
 ## Not decided
 
