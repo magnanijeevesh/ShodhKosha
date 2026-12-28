@@ -1,6 +1,6 @@
-"""Write a long, section-by-section scientific summary in Hinglish with the local AI.
+"""Write a long, section-by-section scientific summary in Hinglish or English.
 
-The model reads the whole paper once and is then asked for one section after
+The local model reads the whole paper once and is then asked for one section after
 another, which gives far more detail than a single request. A paper too long to
 read at once is first condensed into notes, part by part. Every statement is to
 carry its page, and numbers that are not in the paper are listed for checking.
@@ -31,6 +31,10 @@ MAXIMUM_PAPER_CHARACTERS = 60000  # read at once; leaves room for the summary it
 PART_CHARACTERS = 24000
 MAXIMUM_PARTS = 12
 MINIMUM_TEXT_CHARACTERS = 500
+
+HINGLISH = "hinglish"
+ENGLISH = "english"
+LANGUAGES: dict[str, str] = {HINGLISH: "Hinglish", ENGLISH: "English"}  # key -> shown name
 
 # (heading, what the section must contain)
 SECTIONS: tuple[tuple[str, str], ...] = (
@@ -75,7 +79,36 @@ SECTIONS: tuple[tuple[str, str], ...] = (
     ),
 )
 
-_SYSTEM_PROMPT = (
+_ENGLISH_HEADINGS = (
+    "At a glance",
+    "Background and research gap",
+    "Method: what was done and how",
+    "Results, with numbers",
+    "The science behind the results",
+    "Limitations and critical view",
+    "Key terms and takeaways",
+)
+_ENGLISH_SECTIONS = tuple(
+    (
+        heading,
+        content.replace("Authors ne khud bataya", "Stated by the authors").replace(
+            "Dhyan se dekhne layak", "Worth a closer look"
+        ),
+    )
+    for heading, (_hinglish_heading, content) in zip(_ENGLISH_HEADINGS, SECTIONS)
+)
+
+
+def sections_for(language: str) -> tuple[tuple[str, str], ...]:
+    return _ENGLISH_SECTIONS if language == ENGLISH else SECTIONS
+
+
+_ENGLISH_PROMPT = (
+    "You are a scientist who explains research papers to a graduate student in English.\n"
+    "LANGUAGE: Write clear, precise scientific English in full sentences, even if the paper is in "
+    "another language. Explain a specialised term when it first appears.\n"
+)
+_HINGLISH_PROMPT = (
     "You are a scientist who explains research papers to a graduate student in Hinglish.\n"
     "LANGUAGE: Hinglish means everyday conversational Hindi written in the Roman alphabet, mixed "
     "with English. Hindi grammar and verbs carry the sentence; ALL scientific and technical terms, "
@@ -83,9 +116,11 @@ _SYSTEM_PROMPT = (
     "sentences in English, and do not use heavy Sanskritised Hindi.\n"
     "Style example: \u201cAuthors ne sample ko 300 K par anneal kiya, kyunki isse grain boundaries "
     "kam ho jaati hain aur carrier mobility badhti hai [p. 4].\u201d\n"
+)
+_ACCURACY_PROMPT = (
     "ACCURACY:\n"
     "- Use only what the paper says. Copy numbers, units and symbols exactly. If something is not "
-    "in the paper, say \u201cpaper mein nahi bataya gaya\u201d instead of guessing.\n"
+    "in the paper, say \u201c{not_stated}\u201d instead of guessing.\n"
     "- After each factual statement put its page as [p. 4], using the page labels in the text.\n"
     "- Keep the difference between what was measured, calculated and assumed.\n"
     "- Read table rows and columns carefully. Leave out a value if it is unclear which row or "
@@ -120,6 +155,7 @@ class DeepSummaryRequest:
     title: str
     pages: Mapping[int, str]  # zero-based page number -> text
     model_name: str = AUTOMATIC_MODEL
+    language: str = HINGLISH
 
 
 def _without_references(pages: Mapping[int, str]) -> list[tuple[int, str]]:
@@ -169,12 +205,22 @@ def _split_into_parts(pages: Sequence[tuple[int, str]]) -> list[list[tuple[int, 
     return parts
 
 
-def _section_question(index: int) -> str:
-    heading, content = SECTIONS[index]
+def _system_prompt(language: str) -> str:
+    if language == ENGLISH:
+        return _ENGLISH_PROMPT + _ACCURACY_PROMPT.format(not_stated="the paper does not say")
+    return _HINGLISH_PROMPT + _ACCURACY_PROMPT.format(not_stated="paper mein nahi bataya gaya")
+
+
+def _section_question(index: int, language: str) -> str:
+    heading, content = sections_for(language)[index]
+    language_reminder = (
+        "English" if language == ENGLISH
+        else "Hinglish (Hindi in Roman letters, technical terms in English)"
+    )
     return (
         f"Write section {index + 1} of {len(SECTIONS)}: \u201c{heading}\u201d.\n"
         f"It must contain {content}\n"
-        "Write in Hinglish (Hindi in Roman letters, technical terms in English), with [p. N] after "
+        f"Write in {language_reminder}, with [p. N] after "
         "each fact from the paper. Do not repeat earlier sections. Do not write the heading, an "
         "introduction or a closing remark."
     )
@@ -233,17 +279,17 @@ def stream_deep_summary(
             paper_text = "\n\n".join(notes)[:MAXIMUM_PAPER_CHARACTERS]
 
         messages = [
-            {"role": "system", "content": _SYSTEM_PROMPT},
+            {"role": "system", "content": _system_prompt(request.language)},
             {"role": "user", "content": f"TITLE: {request.title}\n\n{kind}\n\n{paper_text}\n\n"},
         ]
-        messages[1]["content"] += _section_question(0)
-        for index, (heading, _content) in enumerate(SECTIONS):
+        messages[1]["content"] += _section_question(0, request.language)
+        for index, (heading, _content) in enumerate(sections_for(request.language)):
             yield "status", (
                 "Reading the paper\u2026" if index == 0
                 else f"Writing section {index + 1} of {len(SECTIONS)}: {heading}\u2026"
             )
             if index:
-                messages.append({"role": "user", "content": _section_question(index)})
+                messages.append({"role": "user", "content": _section_question(index, request.language)})
             yield "text", f"## {heading}\n\n"
             pieces = []
             for piece in ask(messages, 1400):

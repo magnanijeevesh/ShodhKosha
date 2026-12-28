@@ -301,7 +301,30 @@ class LibraryDatabaseTests(unittest.TestCase):
                 upgraded.replace_page_texts(paper_id, [PageText(0, "legacy text")])
                 self.assertEqual(len(upgraded.search_pages(paper_id, "legacy")), 1)
                 upgraded.set_deep_summary(paper_id, "Saar", "m")
+                upgraded.set_deep_summary(paper_id, "Summary", "m", language="english")
+                self.assertEqual(upgraded.get_deep_summary(paper_id, "english").content, "Summary")
                 self.assertEqual(upgraded.get_deep_summary(paper_id).content, "Saar")
+
+    def test_upgrade_keeps_summaries_as_hinglish(self) -> None:
+        import sqlite3
+
+        from shodhkosha import library_database
+
+        with tempfile.TemporaryDirectory() as directory:
+            database_path = Path(directory) / "library.sqlite3"
+            connection = sqlite3.connect(database_path)
+            for version in range(5):
+                connection.executescript(library_database._MIGRATIONS[version])
+            connection.executescript(
+                "INSERT INTO papers (title, date_added, date_modified) VALUES ('Old', 't', 't');"
+                "INSERT INTO deep_summaries VALUES (1, 'Saar', 'qwen', 't');"
+                "PRAGMA user_version = 5;"
+            )
+            connection.close()
+            with LibraryDatabase(database_path) as upgraded:
+                self.assertEqual(upgraded.get_deep_summary(1).content, "Saar")
+                self.assertEqual(upgraded.get_deep_summary(1).model_name, "qwen")
+                self.assertIsNone(upgraded.get_deep_summary(1, "english"))
 
     def test_data_and_settings_persist_on_disk(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

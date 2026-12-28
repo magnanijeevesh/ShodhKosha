@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from PyQt6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 
 from shodhkosha.deep_summary import (  # noqa: E402
+    ENGLISH,
     MAXIMUM_PAPER_CHARACTERS,
     SECTIONS,
     DeepSummaryRequest,
@@ -52,6 +53,16 @@ class DeepSummaryTests(unittest.TestCase):
         self.assertIn("[Page 1]", client.calls[0][1]["content"])
         # Later requests only add to the first, so the paper is read just once.
         self.assertEqual(client.calls[-1][: len(client.calls[0])], client.calls[0])
+
+    def test_english_summary_asks_for_english_only(self) -> None:
+        client = FakeClient("Gold heats up at 532 nm [p. 1].")
+        request = DeepSummaryRequest("Gold", {0: PAGE}, language=ENGLISH)
+        text = "".join(p for kind, p in stream_deep_summary(request, client) if kind == "text")
+        self.assertIn("## Background and research gap", text)
+        sent = " ".join(message["content"] for message in client.calls[-1])
+        for hinglish in ("Hinglish", "bataya", "layak", "aur "):
+            self.assertNotIn(hinglish, sent)
+        self.assertEqual(len(client.calls), len(SECTIONS))
 
     def test_long_paper_is_read_in_parts_to_the_last_page(self) -> None:
         client = FakeClient()
@@ -136,6 +147,22 @@ class DeepSummaryWidgetTests(unittest.TestCase):
 
         self.panel._view.anchorClicked.emit(QUrl(f"cite:{self.paper.paper_id}/0"))
         self.assertEqual(opened, [(self.paper.paper_id, 0)])
+
+    def test_each_language_has_its_own_summary(self) -> None:
+        chosen = []
+        self.panel.language_changed.connect(chosen.append)
+        self.database.set_deep_summary(self.paper.paper_id, "Purana saar")
+        self.panel.set_paper(self.paper)
+        self.panel._language_field.setCurrentIndex(self.panel._language_field.findData(ENGLISH))
+        self.assertEqual(chosen, [ENGLISH])
+        self.assertIn("summary in English", self.panel._view.toPlainText())
+        self.assertEqual(self.panel._write_button.text(), "Write Summary")
+        self._write([("text", "New one")])
+        paper_id = self.paper.paper_id
+        self.assertEqual(self.database.get_deep_summary(paper_id, ENGLISH).content, "New one")
+        self.assertEqual(self.database.get_deep_summary(paper_id).content, "Purana saar")
+        self.panel._language_field.setCurrentIndex(0)
+        self.assertIn("Purana saar", self.panel._view.toPlainText())
 
     def test_failure_keeps_the_old_summary(self) -> None:
         self.database.set_deep_summary(self.paper.paper_id, "Purana")

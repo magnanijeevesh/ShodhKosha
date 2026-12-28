@@ -16,8 +16,8 @@ An offline academic reference manager for Windows.
 - **Chat** with a paper, a collection or the whole library. Answers come from a
   local Ollama model, or from Hermes Agent limited to your library, and link to
   the pages they cite.
-- **Hinglish summary**: a long, section-by-section scientific summary of a paper
-  written by the local AI, with links to the pages.
+- **Long summary in Hinglish or English**: a section-by-section scientific summary of a
+  paper, written by the local AI, with links to the pages.
 - **Cite**: copy `\cite{key}` or drag references into your editor, formatted
   citations in seven styles (APA, IEEE, Nature, ACS, Vancouver, MLA, Chicago), and
   BibTeX with citation keys that stay the same once given.
@@ -36,9 +36,22 @@ for new papers, can be switched off), for the searches you make under Find Paper
 Online, and by Hermes Agent (optional), which downloads its own components and
 checks for its updates.
 
-**Full step-by-step instructions: [INSTALL.md](INSTALL.md)**
+## Install with one line
 
-## Setup (Windows)
+Mac (Apple silicon, macOS 14.4 or newer), in Terminal:
+
+    curl -fsSL https://github.com/magnanijeevesh/ShodhKosha/releases/latest/download/install.sh | bash
+
+Windows, in PowerShell:
+
+    irm https://github.com/magnanijeevesh/ShodhKosha/releases/latest/download/install.ps1 | iex
+
+Then open ShodhKosha like any other application. Run the same line again to update.
+The AI is optional: set it up later under **Tools > AI Setup (Optional)**.
+
+To run it from the source code instead: **[INSTALL.md](INSTALL.md)**
+
+## Setup from the source code (Windows)
 
     python -m venv .venv
     .venv\Scripts\Activate.ps1
@@ -166,9 +179,10 @@ details and marks every page with `<!-- page N -->`. A file you edit is yours:
 ShodhKosha no longer updates, renames or deletes it unless you convert it again.
 Equations often come out rough, and scanned PDFs need Tesseract first.
 
-## Hinglish summary
+## Long summary (Hinglish or English)
 
-Open a paper and press **Write Summary** in the **Hinglish Summary** tab. The
+Open a paper, choose **Hinglish** or **English** in the **Summary** tab and press
+**Write Summary**. A paper can have both; switching does not delete the other. The
 local AI reads the whole paper and writes seven sections: overview, background
 and research gap, method, results with numbers, the science behind them,
 limitations, key terms and takeaways. A 15-page paper took about four minutes on
@@ -226,7 +240,8 @@ terminal, files or web. It is not available in the Windows .exe build.
 | `text_index_queue.py` | Background full-text indexing and OCR of scans |
 | `document_panels.py` | Highlights and search-hit lists |
 | `annotation_export.py` | Highlights and notes as Markdown |
-| `deep_summary.py`, `deep_summary_widget.py` | Long Hinglish summary of a paper |
+| `deep_summary.py`, `deep_summary_widget.py` | Long summary of a paper, in Hinglish or English |
+| `ai_setup.py`, `ai_setup_menu.py` | Optional Ollama, Qwen and Hermes setup menu |
 | `run_shodhkosha.py` (top folder) | Entry point of the packaged application |
 | `packaging/` (top folder) | Builds the downloadable Mac and Windows application |
 

@@ -28,7 +28,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Iterable, Iterator, Mapping, Optional, Sequence, Union
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 ANNOTATION_TYPES = ("highlight", "note", "text")
 READING_STATUSES = ("", "to_read", "reading", "read")
@@ -235,6 +235,22 @@ CREATE TABLE smart_collections (
 );
 """
 
+# One long summary per paper and language.
+_SCHEMA_V6_SQL = """
+CREATE TABLE deep_summaries_by_language (
+    paper_id    INTEGER NOT NULL REFERENCES papers(paper_id) ON DELETE CASCADE,
+    language    TEXT NOT NULL DEFAULT 'hinglish',
+    content     TEXT NOT NULL,
+    model_name  TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL,
+    PRIMARY KEY (paper_id, language)
+);
+INSERT INTO deep_summaries_by_language (paper_id, content, model_name, created_at)
+    SELECT paper_id, content, model_name, created_at FROM deep_summaries;
+DROP TABLE deep_summaries;
+ALTER TABLE deep_summaries_by_language RENAME TO deep_summaries;
+"""
+
 # Applied in order; the key is the schema version each script upgrades from.
 _MIGRATIONS = {
     0: _SCHEMA_SQL,
@@ -242,6 +258,7 @@ _MIGRATIONS = {
     2: _SCHEMA_V3_SQL,
     3: _SCHEMA_V4_SQL,
     4: _SCHEMA_V5_SQL,
+    5: _SCHEMA_V6_SQL,
 }
 _MINIMUM_TITLE_KEY_LENGTH = 20
 
@@ -391,6 +408,7 @@ class PageHit:
 @dataclass(frozen=True)
 class DeepSummary:
     paper_id: int
+    language: str
     content: str  # Markdown with [p. 4] page tags
     model_name: str
     created_at: str
@@ -1255,7 +1273,7 @@ class LibraryDatabase:
                 for table, columns in (
                     ("paper_tags", "tag_id"),
                     ("collection_items", "collection_id, added_at"),
-                    ("deep_summaries", "content, model_name, created_at"),
+                    ("deep_summaries", "language, content, model_name, created_at"),
                 ):
                     self._connection.execute(
                         f"INSERT OR IGNORE INTO {table} (paper_id, {columns}) "
@@ -1502,18 +1520,23 @@ class LibraryDatabase:
 
     # -------------------------------------------------------------- long summaries
 
-    def get_deep_summary(self, paper_id: int) -> Optional[DeepSummary]:
+    def get_deep_summary(
+        self, paper_id: int, language: str = "hinglish"
+    ) -> Optional[DeepSummary]:
         row = self._connection.execute(
-            "SELECT * FROM deep_summaries WHERE paper_id = ?", (paper_id,)
+            "SELECT * FROM deep_summaries WHERE paper_id = ? AND language = ?",
+            (paper_id, language),
         ).fetchone()
         return DeepSummary(**dict(row)) if row is not None else None
 
-    def set_deep_summary(self, paper_id: int, content: str, model_name: str = "") -> None:
+    def set_deep_summary(
+        self, paper_id: int, content: str, model_name: str = "", language: str = "hinglish"
+    ) -> None:
         with self.transaction():
             self._connection.execute(
-                "INSERT OR REPLACE INTO deep_summaries (paper_id, content, model_name, created_at) "
-                "VALUES (?, ?, ?, ?)",
-                (paper_id, content, model_name, _current_timestamp()),
+                "INSERT OR REPLACE INTO deep_summaries "
+                "(paper_id, language, content, model_name, created_at) VALUES (?, ?, ?, ?, ?)",
+                (paper_id, language, content, model_name, _current_timestamp()),
             )
 
     # ----------------------------------------------------------- smart collections

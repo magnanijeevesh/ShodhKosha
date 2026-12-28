@@ -50,6 +50,7 @@ from PyQt6.QtWidgets import (
 )
 
 from shodhkosha.ai_analysis_worker import MODEL_SETTING_KEY, AiAnalysisQueue
+from shodhkosha.ai_setup_menu import AiSetupMenu
 from shodhkosha.app_settings import AppSettings, AppSettingsStore, normalize_display_name
 from shodhkosha.bib_file_links import BibFileLinks, NotOurFileError, write_linked_file
 from shodhkosha.bibliography_import import read_bibliography
@@ -624,6 +625,12 @@ class MainWindow(QMainWindow):
         tools_menu.addAction(self._analyze_selected_action)
         tools_menu.addAction(self._analyze_missing_action)
         tools_menu.addAction(self._choose_model_action)
+        self._ai_setup_menu = AiSetupMenu(self)
+        self._ai_setup_menu.status_message.connect(self._show_status)
+        self._ai_setup_menu.model_downloaded.connect(
+            lambda _name: self._chat_panel.refresh_models()
+        )
+        tools_menu.addMenu(self._ai_setup_menu)
         tools_menu.addSeparator()
         tools_menu.addAction(self._convert_all_action)
         tools_menu.addAction(self._stop_converting_action)
@@ -775,9 +782,12 @@ class MainWindow(QMainWindow):
         self._page_hits_panel = PageHitsPanel(self)
         self._page_hits_panel.hit_requested.connect(self._show_page_hit)
         retriever = LibraryRetriever(self._database, self._markdown_library.read_pages)
-        self._summary_panel = DeepSummaryWidget(self._database, retriever.page_texts, self)
+        self._summary_panel = DeepSummaryWidget(
+            self._database, retriever.page_texts, self, self._app_settings.summary_language
+        )
         self._summary_panel.page_requested.connect(self._show_cited_page)
         self._summary_panel.status_message.connect(self._show_status)
+        self._summary_panel.language_changed.connect(self._save_summary_language)
 
         # Chats are personal: they are kept with the user's settings, not in the library.
         history_path = (
@@ -810,7 +820,7 @@ class MainWindow(QMainWindow):
         self._document_tabs.addTab(inspector_scroll_area, "Details")
         self._document_tabs.addTab(self._annotations_panel, "Highlights")
         self._document_tabs.addTab(self._page_hits_panel, "Search Hits")
-        self._document_tabs.addTab(self._summary_panel, "Hinglish Summary")
+        self._document_tabs.addTab(self._summary_panel, "Summary")
         self._document_tabs.addTab(self._chat_panel, "Chat")
 
         self._document_splitter = QSplitter(Qt.Orientation.Vertical, self)
@@ -898,6 +908,7 @@ class MainWindow(QMainWindow):
         self._markdown_queue.finish_background_work()
         self._doi_queue.finish_background_work()
         self._summary_panel.finish_background_work()
+        self._ai_setup_menu.finish_background_work()
         if self._online_dialog is not None:
             self._online_dialog.finish_background_work()
         self._chat_panel.finish_background_work()
@@ -2404,6 +2415,10 @@ class MainWindow(QMainWindow):
         if self._settings_store is not None:
             self._settings_store.save(self._app_settings)
 
+    def _save_summary_language(self, language: str) -> None:
+        self._app_settings.summary_language = language
+        self._save_app_settings()
+
     def _show_cited_page(self, paper_id: int, page_number: int) -> None:
         """Open the paper and page a chat answer refers to."""
         if paper_id != self._displayed_paper_id:
@@ -2863,10 +2878,10 @@ class MainWindow(QMainWindow):
         try:
             installed = list_local_chat_models(create_local_client(timeout_seconds=5))
         except Exception:  # Ollama is not running, or not installed
-            self._show_status("Ollama is not running. Start Ollama to choose a model.")
+            self._show_status("Ollama is not running. Start or install it under Tools > AI Setup.")
             return
         if not installed:
-            self._show_status("No models are installed. Run in a terminal: ollama pull llama3.2")
+            self._show_status("No models are installed. Download one under Tools > AI Setup.")
             return
         automatic_label = "Automatic (use an installed model)"
         labels = [automatic_label, *installed]

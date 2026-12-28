@@ -152,7 +152,7 @@ def translate_client_error(error: Exception, model_name: str) -> AiError:
     if status_code == 404:
         return AiUnavailableError(
             f"The AI model '{model_name}' is not installed. "
-            f"Run this in a terminal: ollama pull {model_name}"
+            "Choose another model, or download one under Tools > AI Setup."
         )
     error_type = type(error)
     is_connection_problem = isinstance(error, (ConnectionError, TimeoutError)) or (

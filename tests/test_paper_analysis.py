@@ -89,7 +89,8 @@ class PromptTests(unittest.TestCase):
                 AnalysisRequest(PAPER_TEXT, model_name="llama3.2"),
                 FakeClient(error=ModelMissingError("not found")),
             )
-        self.assertIn("ollama pull llama3.2", str(raised.exception))
+        self.assertIn("'llama3.2' is not installed", str(raised.exception))
+        self.assertIn("AI Setup", str(raised.exception))
 
         with self.assertRaises(AiResponseError):
             request_analysis(request, FakeClient(error=RuntimeError("boom")))

@@ -15,11 +15,9 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT), str(Path(__file__).resolve().parent)]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import make_icon  # noqa: E402
-
-from shodhkosha import __version__  # noqa: E402
 
 # Parts loaded by name or with data files, which PyInstaller cannot see by itself.
 _COLLECT_ALL = ("pymupdf", "pymupdf4llm", "certifi")
@@ -65,6 +63,7 @@ def build(output: Path) -> Path:
     subprocess.run([*command, str(ROOT / "run_shodhkosha.py")], check=True)
     check(output)
 
+    # install.sh and install.ps1 download these files by name.
     machine = {"arm64": "Apple-Silicon", "x86_64": "Intel"}.get(platform.machine(), "x64")
     if sys.platform == "darwin":
         image_root = output / "image"
@@ -74,7 +73,7 @@ def build(output: Path) -> Path:
         subprocess.run(["ditto", str(application), str(image_root / application.name)], check=True)
         (image_root / "Applications").symlink_to("/Applications")
         shutil.copy2(ROOT / "LICENSE", image_root / "LICENSE.txt")
-        result = output / f"ShodhKosha-{__version__}-Mac-{machine}.dmg"
+        result = output / f"ShodhKosha-Mac-{machine}.dmg"
         subprocess.run(
             ["hdiutil", "create", "-volname", "ShodhKosha", "-srcfolder", str(image_root),
              "-ov", "-format", "UDZO", str(result)],
@@ -83,7 +82,7 @@ def build(output: Path) -> Path:
         shutil.rmtree(image_root)
         return result
     shutil.copy2(ROOT / "LICENSE", output / "dist" / "ShodhKosha" / "LICENSE.txt")
-    name = f"ShodhKosha-{__version__}-{platform.system()}-{machine}"
+    name = f"ShodhKosha-{platform.system()}-{machine}"
     return Path(shutil.make_archive(str(output / name), "zip", output / "dist", "ShodhKosha"))
 
 

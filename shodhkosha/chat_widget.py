@@ -156,6 +156,7 @@ class ChatWidget(QWidget):
         self._retriever = retriever
         self._history = history
         self._preferred_model = model_name
+        self._offered_hermes = hermes
         self._hermes = hermes if hermes is not None and find_hermes() else None
         self._paper: Optional[Paper] = None
         self._chat: Optional[Chat] = None
@@ -288,6 +289,8 @@ class ChatWidget(QWidget):
         self._model_field.addItem("Automatic model", AUTOMATIC_MODEL)
         for name in models:
             self._model_field.addItem(name, name)
+        if self._hermes is None and self._offered_hermes is not None and find_hermes():
+            self._hermes = self._offered_hermes  # installed since the window opened
         if self._hermes is not None:
             self._model_field.addItem(HERMES_LABEL, HERMES_CHOICE)
         index = self._model_field.findData(self._preferred_model)

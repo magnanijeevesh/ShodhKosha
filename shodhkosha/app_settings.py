@@ -70,6 +70,7 @@ class AppSettings:
     cite_command: str = ""  # how a key is written for an editor; empty: \\cite{...}
     bib_links: str = ""  # .bib files kept up to date on this computer, as JSON
     chat_model: str = ""  # model or assistant used in the Chat tab; empty: automatic
+    summary_language: str = ""  # "hinglish" or "english"; empty: Hinglish
 
     @property
     def has_library_directory(self) -> bool:

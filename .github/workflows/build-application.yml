@@ -25,6 +25,18 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
       - run: python packaging/build_app.py package-output
+      - name: Install it with install.sh
+        if: runner.os == 'macOS'
+        run: |
+          SHODHKOSHA_PACKAGE="$PWD/package-output/ShodhKosha-Mac-Apple-Silicon.dmg" bash install.sh
+          test -x /Applications/ShodhKosha.app/Contents/MacOS/ShodhKosha
+      - name: Install it with install.ps1
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $env:SHODHKOSHA_PACKAGE = "$PWD\package-output\ShodhKosha-Windows-x64.zip"
+          Get-Content install.ps1 -Raw | Invoke-Expression
+          if (-not (Test-Path "$env:LOCALAPPDATA\Programs\ShodhKosha\ShodhKosha.exe")) { exit 1 }
       - uses: actions/upload-artifact@v4
         with:
           name: ShodhKosha-${{ runner.os }}
@@ -40,10 +52,11 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: files
           merge-multiple: true
-      - run: gh release create "$GITHUB_REF_NAME" files/* --draft --title "ShodhKosha $GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY"
+      - run: gh release create "$GITHUB_REF_NAME" files/* install.sh install.ps1 --draft --title "ShodhKosha $GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY"
         env:
           GH_TOKEN: ${{ github.token }}

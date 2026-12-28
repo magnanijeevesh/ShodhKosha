@@ -1,4 +1,4 @@
-"""Panel that writes and shows the long Hinglish summary of the open paper."""
+"""Panel that writes and shows the long summary of the open paper, in Hinglish or English."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from PyQt6.QtCore import QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QTextCursor, QTextDocument
 from PyQt6.QtWidgets import (
     QApplication,
+    QComboBox,
     QFileDialog,
     QHBoxLayout,
     QLabel,
@@ -22,6 +23,8 @@ from PyQt6.QtWidgets import (
 from shodhkosha.ai_analysis_worker import MODEL_SETTING_KEY
 from shodhkosha.chat_widget import ChatWorker, ConversationView
 from shodhkosha.deep_summary import (
+    HINGLISH,
+    LANGUAGES,
     DeepSummaryRequest,
     link_pages,
     numbers_not_in_paper,
@@ -33,7 +36,7 @@ from shodhkosha.library_storage import sanitize_file_name
 from shodhkosha.local_models import AUTOMATIC_MODEL
 
 _EMPTY_TEXT = (
-    "The local AI can read the whole paper and write a long, detailed summary in Hinglish: "
+    "The local AI can read the whole paper and write a long, detailed summary in {language}: "
     "background, method, results with their numbers, the science behind them, limitations and "
     "key terms, with links to the pages. It takes several minutes and nothing leaves this computer."
 )
@@ -45,12 +48,14 @@ class DeepSummaryWidget(QWidget):
 
     page_requested = pyqtSignal(int, int)  # paper_id, zero-based page
     status_message = pyqtSignal(str)
+    language_changed = pyqtSignal(str)
 
     def __init__(
         self,
         database: LibraryDatabase,
         page_text_provider: Callable[[int], Mapping[int, str]],
         parent: Optional[QWidget] = None,
+        language: str = HINGLISH,
     ) -> None:
         super().__init__(parent)
         self.setObjectName("inspectorPanel")
@@ -58,7 +63,9 @@ class DeepSummaryWidget(QWidget):
         self._page_text_provider = page_text_provider
         self._paper: Optional[Paper] = None
         self._worker: Optional[ChatWorker] = None
+        self._language = language if language in LANGUAGES else HINGLISH
         self._writing_paper_id: Optional[int] = None
+        self._writing_language = self._language
         self._writing_pages: Mapping[int, str] = {}
         self._written = ""
         self._redraw_timer = QTimer(self)
@@ -69,6 +76,12 @@ class DeepSummaryWidget(QWidget):
         self.set_paper(None)
 
     def _build_interface(self) -> None:
+        self._language_field = QComboBox(self)
+        self._language_field.setToolTip("Language of the summary. Each paper can have both.")
+        for key, name in LANGUAGES.items():
+            self._language_field.addItem(name, key)
+        self._language_field.setCurrentIndex(self._language_field.findData(self._language))
+        self._language_field.currentIndexChanged.connect(self._on_language_chosen)
         self._write_button = QPushButton(self)
         self._write_button.setObjectName("primaryButton")
         self._write_button.clicked.connect(lambda _checked=False: self.write_or_stop())
@@ -79,6 +92,7 @@ class DeepSummaryWidget(QWidget):
         self._status_label = QLabel(self)
         self._status_label.setObjectName("mutedLabel")
         row = QHBoxLayout()
+        row.addWidget(self._language_field)
         row.addWidget(self._status_label, 1)
         row.addWidget(self._copy_button)
         row.addWidget(self._save_button)
@@ -100,7 +114,11 @@ class DeepSummaryWidget(QWidget):
 
     @property
     def _shows_writing(self) -> bool:
-        return self._paper is not None and self._paper.paper_id == self._writing_paper_id
+        return (
+            self._paper is not None
+            and self._paper.paper_id == self._writing_paper_id
+            and self._language == self._writing_language
+        )
 
     def set_paper(self, paper: Optional[Paper]) -> None:
         previous_id = self._paper.paper_id if self._paper else None
@@ -109,17 +127,29 @@ class DeepSummaryWidget(QWidget):
         if self._shows_writing:
             self._status_label.setText("Writing\u2026")
         if (paper.paper_id if paper else None) != previous_id:
-            self._view.clear()
-            self._redraw()
-            # Inserting text moves the view to the end of it, also once it is laid out.
-            self._view.moveCursor(QTextCursor.MoveOperation.Start)
-            self._view.verticalScrollBar().setValue(0)
+            self._show_from_start()
         else:
             self._redraw()
         self._update_buttons()
 
+    def _show_from_start(self) -> None:
+        self._view.clear()
+        self._redraw()
+        # Inserting text moves the view to the end of it, also once it is laid out.
+        self._view.moveCursor(QTextCursor.MoveOperation.Start)
+        self._view.verticalScrollBar().setValue(0)
+
+    def _on_language_chosen(self) -> None:
+        self._language = self._language_field.currentData()
+        self._status_label.setText("Writing\u2026" if self._shows_writing else "")
+        self._show_from_start()
+        self._update_buttons()
+        self.language_changed.emit(self._language)
+
     def _stored_text(self) -> str:
-        summary = self._database.get_deep_summary(self._paper.paper_id) if self._paper else None
+        if self._paper is None:
+            return ""
+        summary = self._database.get_deep_summary(self._paper.paper_id, self._language)
         return summary.content if summary is not None else ""
 
     def _update_buttons(self) -> None:
@@ -142,7 +172,11 @@ class DeepSummaryWidget(QWidget):
         is_partial = self._shows_writing and bool(self._written)
         text = self._written if is_partial else self._stored_text()
         if not text:
-            hint = _EMPTY_TEXT if self._paper is not None else "Select a reference first."
+            hint = (
+                _EMPTY_TEXT.format(language=LANGUAGES[self._language])
+                if self._paper is not None
+                else "Select a reference first."
+            )
             cursor.insertHtml(f'<p><span style="color: gray">{html.escape(hint)}</span></p>')
             return
         if not is_partial:
@@ -179,7 +213,8 @@ class DeepSummaryWidget(QWidget):
             answer = QMessageBox.question(
                 self,
                 "Write Again",
-                "Write a new summary? It replaces the present one once it is complete.",
+                f"Write a new {LANGUAGES[self._language]} summary? It replaces the present one once "
+                "it is complete.",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
                 QMessageBox.StandardButton.Cancel,
             )
@@ -193,7 +228,9 @@ class DeepSummaryWidget(QWidget):
             self._paper.title,
             pages,
             self._database.get_setting(MODEL_SETTING_KEY, AUTOMATIC_MODEL),
+            self._language,
         )
+        self._writing_language = self._language
         self._writing_paper_id = self._paper.paper_id
         self._writing_pages = pages
         self._written = ""
@@ -232,7 +269,7 @@ class DeepSummaryWidget(QWidget):
         text = tidy_summary(self._written, max(self._writing_pages) + 1)
         try:
             self._database.get_paper(paper_id)
-            self._database.set_deep_summary(paper_id, text)
+            self._database.set_deep_summary(paper_id, text, language=self._writing_language)
         except RecordNotFoundError:
             self._finish("That paper is no longer in the library.")
         except Exception as error:  # for example, the library became read-only meanwhile
@@ -270,7 +307,8 @@ class DeepSummaryWidget(QWidget):
         self.status_message.emit("Summary copied.")
 
     def _save_as(self) -> None:
-        name = sanitize_file_name(f"{self._paper.title} - Hinglish summary", "summary") + ".md"
+        name = sanitize_file_name(f"{self._paper.title} - {LANGUAGES[self._language]} summary", "summary")
+        name += ".md"
         file_path, _selected_filter = QFileDialog.getSaveFileName(
             self, "Save Summary", name, "Markdown files (*.md)"
         )

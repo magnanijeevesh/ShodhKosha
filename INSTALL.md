@@ -102,8 +102,9 @@ It is not signed with a paid Apple or Microsoft certificate, so the system warns
 - **Windows**: extract the `.zip`, start `ShodhKosha.exe`, then choose
   **More info > Run anyway**.
 
-Ollama (AI features) and Tesseract (scanned PDFs) stay separate programs; everything
-else works without them.
+The AI is optional. **Tools > AI Setup (Optional)** opens the download pages of Ollama
+and Hermes and downloads a Qwen model with a progress bar. Tesseract (scanned PDFs) is a
+separate program too. Everything else works without them.
 
 ## Where your library is kept
 
