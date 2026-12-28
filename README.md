@@ -1,6 +1,6 @@
 # ShodhKosha
 
-An offline academic reference manager for Windows.
+An offline academic reference manager for Mac and Windows.
 
 - **Import** PDFs by drag and drop, file or whole folder, with duplicate detection.
 - **Import .bib and RIS files** from JabRef, Zotero or a publisher, with the PDFs
