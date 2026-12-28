@@ -53,12 +53,10 @@ def bundle(environment: Path, target: Path) -> Path:
     if IS_WINDOWS:
         program = environment / "Library" / "bin" / "tesseract.exe"
         library_folders = [environment / "Library" / "bin", environment]
-        data = environment / "Library" / "share" / "tessdata"
         libraries_target = target / "bin"
     else:
         program = environment / "bin" / "tesseract"
         library_folders = [environment / "lib"]
-        data = environment / "share" / "tessdata"
         libraries_target = target / "lib"
     (target / "bin").mkdir(parents=True)
     libraries_target.mkdir(exist_ok=True)
@@ -79,6 +77,7 @@ def bundle(environment: Path, target: Path) -> Path:
             waiting.append(source)
 
     (target / "tessdata").mkdir()
-    shutil.copy2(data / "eng.traineddata", target / "tessdata")
+    language = next(environment.rglob("tessdata/eng.traineddata"))  # differs by system
+    shutil.copy2(language, target / "tessdata")
     _copy_licenses(environment, sources, target / "licenses")
     return copied_program
