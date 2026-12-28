@@ -12,6 +12,7 @@ small, useful steps first.
 | 5 | More search sources | Medium |
 | 6 | Many citation styles, and citations in Word | Large |
 | 7 | Browser button | Large |
+| 8 | Overleaf connection | Medium |
 
 ## 1. Journal abbreviations
 
@@ -60,6 +61,26 @@ page saves the reference, and its PDF if the user may open it. Start with pages
 that state their DOI or citation details, which most journals do. The extension
 talks only to ShodhKosha on the same computer, which must accept requests from
 the extension alone, not from any web page. Until then: paste the DOI.
+
+## 8. Overleaf connection
+
+Keep the .bib file of a collection up to date inside an Overleaf project. Overleaf
+has no direct connection for programs like ours, but it allows these ways:
+
+- **Synced folder** (paid Overleaf): Overleaf can sync projects with Dropbox.
+  Linking a collection to a .bib file in the project's synced folder already uses
+  what ShodhKosha has; add a guided set-up and test it.
+- **Git** (paid Overleaf): the user pastes the project's Git address and a token
+  from their Overleaf account. ShodhKosha fetches the project, changes only its own
+  .bib file and sends it back. The token goes in the system's password store,
+  never in the library or settings file. Tokens expire after a year. Stop and ask
+  if the file was changed in Overleaf.
+- **From a web address** (probably also free Overleaf): Overleaf reads the .bib from
+  a link, and the user presses Refresh. The file must be online at a direct link,
+  so anyone with the link could read the list of references: ask first.
+
+Start with the synced folder and Git. It is enough if the project's owner has the
+paid plan; a university may provide it.
 
 ## Not decided
 
