@@ -10,6 +10,8 @@ import html
 import json
 import re
 import socket
+import ssl
+import sys
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -36,6 +38,20 @@ class NotFoundOnlineError(DoiLookupError):
     """The service has no such record."""
 
 
+def _secure_context() -> ssl.SSLContext:
+    """Certificate checks that also work in the packaged application.
+
+    Its Python looks for certificates where the computer that built it keeps them,
+    which other computers may not have, so it also brings its own list.
+    """
+    context = ssl.create_default_context()
+    if getattr(sys, "frozen", False):
+        import certifi
+
+        context.load_verify_locations(certifi.where())
+    return context
+
+
 def fetch(
     url: str,
     service_name: str,
@@ -45,7 +61,9 @@ def fetch(
     """Download one address. Raises DoiLookupError with a message for the user."""
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     try:
-        with urllib.request.urlopen(request, timeout=timeout_seconds) as response:
+        with urllib.request.urlopen(
+            request, timeout=timeout_seconds, context=_secure_context()
+        ) as response:
             content = response.read(maximum_bytes + 1)
     except urllib.error.HTTPError as error:
         if error.code == 404:

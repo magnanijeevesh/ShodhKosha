@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from shodhkosha.doi_lookup import (  # noqa: E402
     DoiLookupError,
+    _secure_context,
     look_up_doi,
     normalize_doi,
     parse_crossref_work,
@@ -102,6 +103,15 @@ class DoiLookupTests(unittest.TestCase):
         self.assertEqual(
             request.full_url, "https://api.crossref.org/works/10.1021/acsnano.2c09212"
         )
+
+    def test_packaged_application_brings_its_own_certificates(self) -> None:
+        nowhere = {"SSL_CERT_FILE": "/nonexistent", "SSL_CERT_DIR": "/nonexistent"}
+        with mock.patch.dict("os.environ", nowhere), mock.patch.object(
+            sys, "frozen", True, create=True
+        ):
+            context = _secure_context()
+        self.assertGreater(context.cert_store_stats()["x509_ca"], 50)
+        self.assertTrue(context.check_hostname)
 
     def test_failures_become_readable_messages(self) -> None:
         not_found = urllib.error.HTTPError("url", 404, "Not Found", None, io.BytesIO(b""))

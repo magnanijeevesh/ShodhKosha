@@ -227,7 +227,8 @@ terminal, files or web. It is not available in the Windows .exe build.
 | `document_panels.py` | Highlights and search-hit lists |
 | `annotation_export.py` | Highlights and notes as Markdown |
 | `deep_summary.py`, `deep_summary_widget.py` | Long Hinglish summary of a paper |
-| `run_shodhkosha.py` (top folder) | Entry point for building the .exe |
+| `run_shodhkosha.py` (top folder) | Entry point of the packaged application |
+| `packaging/` (top folder) | Builds the downloadable Mac and Windows application |
 
 ## License
 

@@ -78,17 +78,32 @@ cd $HOME\Documents\ShodhKosha
 python -m shodhkosha
 ```
 
-## 7. Optional: build a one-click program
+## 7. Optional: build the downloadable application
 
 ```powershell
-pip install pyinstaller
-pyinstaller --noconfirm --windowed --name ShodhKosha run_shodhkosha.py
+python packaging\build_app.py $HOME\ShodhKosha-build
 ```
 
-The program is `dist\ShodhKosha\ShodhKosha.exe`. Right-click it and choose
-**Send to > Desktop (create shortcut)**. Keep the whole `dist\ShodhKosha`
-folder together; the .exe needs the files beside it. Ollama and Tesseract
-stay separate programs.
+This makes a `.zip` with `ShodhKosha.exe` on Windows, or a `.dmg` on a Mac
+(`python packaging/build_app.py ~/ShodhKosha-build`). Each system can only build its
+own version. Keep the output folder outside OneDrive. On Windows, keep the whole
+`ShodhKosha` folder from the .zip together; the .exe needs the files beside it.
+
+On GitHub, **Actions > Build application > Run workflow** builds both. Pushing a tag
+such as `v0.1.0` also puts them in a draft release, to be checked and published by hand.
+
+### Opening the downloaded application the first time
+
+It is not signed with a paid Apple or Microsoft certificate, so the system warns once.
+
+- **Mac** (Apple silicon, macOS 14.4 or newer): open the `.dmg` and drag ShodhKosha to
+  Applications. Open it once, close the warning, then go to **System Settings > Privacy &
+  Security** and choose **Open Anyway**.
+- **Windows**: extract the `.zip`, start `ShodhKosha.exe`, then choose
+  **More info > Run anyway**.
+
+Ollama (AI features) and Tesseract (scanned PDFs) stay separate programs; everything
+else works without them.
 
 ## Where your library is kept
 
