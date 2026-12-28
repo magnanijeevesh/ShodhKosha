@@ -47,7 +47,8 @@ Windows, in PowerShell:
     irm https://github.com/magnanijeevesh/ShodhKosha/releases/latest/download/install.ps1 | iex
 
 Then open ShodhKosha like any other application. Run the same line again to update.
-The AI is optional: set it up later under **Tools > AI Setup (Optional)**.
+Everything it needs is included, also OCR for scanned PDFs; Python is not required.
+The AI (Ollama, Qwen, Hermes) is not installed: it is optional, set it up later under **Tools > AI Setup (Optional)**.
 
 To run it from the source code instead: **[INSTALL.md](INSTALL.md)**
 

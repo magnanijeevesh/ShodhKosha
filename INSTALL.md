@@ -86,7 +86,8 @@ python packaging\build_app.py $HOME\ShodhKosha-build
 
 This makes a `.zip` with `ShodhKosha.exe` on Windows, or a `.dmg` on a Mac
 (`python packaging/build_app.py ~/ShodhKosha-build`). Each system can only build its
-own version. Keep the output folder outside OneDrive. On Windows, keep the whole
+own version. To include Tesseract, add the folder of a conda-forge environment that has it
+as a second argument (see `.github/workflows/build-application.yml`). Keep the output folder outside OneDrive. On Windows, keep the whole
 `ShodhKosha` folder from the .zip together; the .exe needs the files beside it.
 
 On GitHub, **Actions > Build application > Run workflow** builds both. Pushing a tag
@@ -103,8 +104,8 @@ It is not signed with a paid Apple or Microsoft certificate, so the system warns
   **More info > Run anyway**.
 
 The AI is optional. **Tools > AI Setup (Optional)** opens the download pages of Ollama
-and Hermes and downloads a Qwen model with a progress bar. Tesseract (scanned PDFs) is a
-separate program too. Everything else works without them.
+and Hermes and downloads a Qwen model with a progress bar. Everything else, also OCR for
+scanned PDFs, is included and works without them.
 
 ## Where your library is kept
 

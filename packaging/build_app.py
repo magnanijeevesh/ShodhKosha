@@ -1,6 +1,6 @@
 """Build the downloadable application for the computer this runs on.
 
-    python packaging/build_app.py <output folder>
+    python packaging/build_app.py <output folder> [<conda environment with Tesseract>]
 
 macOS: ShodhKosha.app in a .dmg. Windows: a .zip with ShodhKosha.exe. Use an
 output folder outside OneDrive; the build writes thousands of files.
@@ -13,10 +13,12 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import Optional
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import bundle_ocr  # noqa: E402
 import make_icon  # noqa: E402
 
 # Parts loaded by name or with data files, which PyInstaller cannot see by itself.
@@ -49,7 +51,36 @@ def check(output: Path) -> None:
         raise RuntimeError("The packaged program did not convert the test PDF.")
 
 
-def build(output: Path) -> Path:
+def add_ocr(output: Path, environment: Path) -> None:
+    """Put Tesseract inside the application and let it read a small picture."""
+    import os
+
+    import pymupdf
+
+    if sys.platform == "darwin":
+        application = output / "dist" / "ShodhKosha.app"
+        target = application / "Contents" / "Resources" / "ocr"
+    else:
+        target = output / "dist" / "ShodhKosha" / "ocr"
+    program = bundle_ocr.bundle(environment, target)
+    if sys.platform == "darwin":  # the contents changed, so seal the application again
+        subprocess.run(["codesign", "--force", "--sign", "-", str(application)], check=True)
+        subprocess.run(["codesign", "--verify", "--deep", "--strict", str(application)], check=True)
+    document = pymupdf.open()
+    document.new_page().insert_text((72, 72), "Scanned nanorods", fontsize=24)
+    picture = output / "scan.png"
+    document[0].get_pixmap(dpi=200).save(picture)
+    # Nothing from this computer's own programs may be needed.
+    minimal = {name: os.environ[name] for name in ("SYSTEMROOT", "TEMP", "TMP") if name in os.environ}
+    read = subprocess.run(
+        [str(program), str(picture), "stdout", "-l", "eng", "--tessdata-dir", str(target / "tessdata")],
+        check=True, capture_output=True, text=True, env=minimal, timeout=120,
+    ).stdout
+    if "Scanned nanorods" not in read:
+        raise RuntimeError(f"The packaged Tesseract did not read the picture: {read!r}")
+
+
+def build(output: Path, ocr_environment: Optional[Path] = None) -> Path:
     output.mkdir(parents=True, exist_ok=True)
     icon = make_icon.main(output / "icon")
     command = [
@@ -62,6 +93,8 @@ def build(output: Path) -> Path:
         command += ["--collect-all", package]
     subprocess.run([*command, str(ROOT / "run_shodhkosha.py")], check=True)
     check(output)
+    if ocr_environment is not None:
+        add_ocr(output, ocr_environment)
 
     # install.sh and install.ps1 download these files by name.
     machine = {"arm64": "Apple-Silicon", "x86_64": "Intel"}.get(platform.machine(), "x64")
@@ -87,4 +120,4 @@ def build(output: Path) -> Path:
 
 
 if __name__ == "__main__":
-    print("Built", build(Path(sys.argv[1]).resolve()))
+    print("Built", build(*(Path(argument).resolve() for argument in sys.argv[1:3])))

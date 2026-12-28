@@ -27,7 +27,7 @@ main() {
     trap 'hdiutil detach -quiet "$work/image" 2>/dev/null || true; rm -rf "$work"' EXIT
     if [ -z "$package" ]; then
         package="$work/ShodhKosha.dmg"
-        echo "Downloading ShodhKosha (about 150 MB)..."
+        echo "Downloading ShodhKosha (about 180 MB)..."
         curl -fL --progress-bar -o "$package" "$url" || fail "the download failed."
     fi
     mkdir "$work/image"

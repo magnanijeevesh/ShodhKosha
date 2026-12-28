@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: [macos-15, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -24,7 +24,14 @@ jobs:
       - run: python -m unittest discover tests
         env:
           QT_QPA_PLATFORM: offscreen
-      - run: python packaging/build_app.py package-output
+      - uses: mamba-org/setup-micromamba@v2
+        id: ocr
+        with:
+          environment-name: ocr
+          create-args: --override-channels -c conda-forge tesseract=5.5
+          init-shell: none
+          generate-run-shell: false
+      - run: python packaging/build_app.py package-output "${{ steps.ocr.outputs.environment-path }}"
       - name: Install it with install.sh
         if: runner.os == 'macOS'
         run: |

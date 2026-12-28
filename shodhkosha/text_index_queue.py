@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import sys
 import tempfile
 import uuid
 from collections import deque
@@ -34,8 +35,31 @@ _TESSERACT_LOCATIONS = (
 )
 
 
+def _bundled_ocr_directory() -> Optional[Path]:
+    """The Tesseract folder inside the packaged application, if it has one."""
+    if not getattr(sys, "frozen", False):
+        return None
+    program = Path(sys.executable)
+    contents = program.parents[1] / "Resources" if sys.platform == "darwin" else program.parent
+    directory = contents / "ocr"
+    return directory if directory.is_dir() else None
+
+
+def ocr_arguments(tesseract_path: str, image_path: str) -> list[str]:
+    arguments = [image_path, "stdout", "-l", _OCR_LANGUAGE]
+    language_data = Path(tesseract_path).parents[1] / "tessdata"
+    if (language_data / f"{_OCR_LANGUAGE}.traineddata").is_file():  # the bundled copy
+        arguments += ["--tessdata-dir", str(language_data)]
+    return arguments
+
+
 def find_tesseract() -> Optional[str]:
     """Path of the Tesseract OCR program, or None if it is not installed."""
+    bundled = _bundled_ocr_directory()
+    if bundled is not None:
+        for name in ("tesseract", "tesseract.exe"):
+            if (bundled / "bin" / name).is_file():
+                return str(bundled / "bin" / name)
     found = shutil.which("tesseract")
     if found:
         return found
@@ -194,7 +218,7 @@ class TextIndexQueue(QObject):
         self._ocr_process = process
         self._update_indicator()
         process.start(
-            self._tesseract_path, [str(self._ocr_image_path), "stdout", "-l", _OCR_LANGUAGE]
+            self._tesseract_path, ocr_arguments(self._tesseract_path, str(self._ocr_image_path))
         )
 
     def _release_ocr_process(self) -> Optional[QProcess]:
